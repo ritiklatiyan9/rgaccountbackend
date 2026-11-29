@@ -264,6 +264,8 @@ export async function startPoolMoneyPreview({ port = poolPreviewPort(), database
     const listener = app.listen(poolPreviewPort(port), '127.0.0.1', () => resolve(listener));
     listener.once('error', reject);
   });
+  // Open a database connection now so the first dashboard read does not pay for it.
+  database.query('SELECT 1').catch(() => {});
   return { app, server, port: server.address().port };
 }
 

@@ -107,8 +107,10 @@ export const getCommissionReceivers = asyncHandler(async (req, res) => {
 // Keep it independent of receipt signing, transaction visibility and resales.
 export const getCommissionAllocations = asyncHandler(async (req, res) => {
   const siteId=positiveId(req.query.site_id), plotId=positiveId(req.query.plot_id);
-  await assertAllocationSite(pool,req.user,siteId);
-  const [plotResult,agentsResult]=await Promise.all([
+  // The access check runs alongside the two reads (one round trip, not two);
+  // nothing is returned unless it passes.
+  const [,plotResult,agentsResult]=await Promise.all([
+    assertAllocationSite(pool,req.user,siteId),
     pool.query(`SELECT p.id AS plot_id,p.site_id,p.plot_no,p.buyer_name,p.plot_size,p.plot_rate,p.plot_commission,
       to_jsonb(p)->>'approval_status' AS approval_status,to_jsonb(p)->>'assigned_admin_id' AS assigned_admin_id,to_jsonb(p)->>'status' AS status,to_jsonb(p)->>'buyer_member_id' AS buyer_member_id,to_jsonb(p)->>'booking_date' AS booking_date,
       to_jsonb(p)->>'updated_at' AS booking_revision_updated_at,to_jsonb(p)->>'booking_cancelled_at' AS booking_cancelled_at,
