@@ -30,6 +30,7 @@ import { up as migrateQuickTransfers, VERSION as quickTransferVersion } from './
 import { up as migrateSiteCashReceipts } from './migrations/255_site_cash_receipts.js';
 import { up as migrateSiteMoneyTransfers } from './migrations/256_site_money_transfers.js';
 import { up as migrateSiteTransferLedgers } from './migrations/257_site_transfer_ledgers.js';
+import { up as migrateShopAgreementPrints } from './migrations/260_shop_agreement_prints.js';
 import 'dotenv/config';
 import http from 'http';
 import app from './app.js';
@@ -127,6 +128,7 @@ connectDB().then(async () => {
   await migrateSiteCashReceipts(pool);
   await migrateSiteMoneyTransfers(pool);
   await migrateSiteTransferLedgers(pool);
+  await migrateShopAgreementPrints(pool);
   const constructionStartup = await ensureConstructionStartup(pool);
   console.log(constructionStartup.current
     ? '[startup] Construction schema current; installed migrations skipped'
