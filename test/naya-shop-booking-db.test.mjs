@@ -127,7 +127,8 @@ test('the public map reflects live Accounts inventory and holds prevent competin
   assert.equal(order.status, 'checkout');
   assert.equal(order.amount, 10_000_000);
   assert.equal(order.currency, 'INR');
-  assert.equal((await service.mapStatus()).shops.find(shop => shop.id === 1).status, 'pending');
+  assert.deepEqual((await service.mapStatus()).shops.find(shop => shop.id === 1),
+    { id: 1, status: 'unavailable', checkoutHeld: true });
   assert.equal((await service.newOrder(input)).orderId, order.orderId);
   await assert.rejects(service.newOrder(checkout(1, '9876543211')), { code: 'SHOP_UNAVAILABLE' });
   await assert.rejects(service.newOrder(checkout(4)), { code: 'CHECKOUT_EXISTS' });
@@ -181,11 +182,14 @@ test('refreshing checkout reuses the same order and holds off when Razorpay is p
 
   const payment = paymentFor(order.orderId, { captured: false });
   assert.deepEqual(await service.resumeCheckout(input), { status: 'processing' });
+  assert.deepEqual((await service.mapStatus()).shops.find(shop => shop.id === 1),
+    { id: 1, status: 'unavailable', checkoutHeld: true });
   await db.query("UPDATE naya_website_shop_bookings SET hold_expires_at = now() - interval '1 minute' WHERE id = $1", [input.requestId]);
   assert.deepEqual(await service.resumeCheckout(input), { status: 'processing' });
   Object.assign(payment, { status: 'captured', captured: true });
   Object.assign(orders.get(order.orderId), { status: 'paid', amount_paid: order.amount });
   assert.deepEqual(await service.resumeCheckout(input), { status: 'pending' });
+  assert.deepEqual((await service.mapStatus()).shops.find(shop => shop.id === 1), { id: 1, status: 'pending' });
   assert.equal(orders.size, 1);
 });
 

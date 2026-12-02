@@ -113,9 +113,13 @@ export function createNayaShopBookingService({ db = pool, gateway = createNayaRa
   async function mapStatus() {
     const [{ rows }, reviewerId, amount] = await Promise.all([
       db.query(`SELECT ${SHOP_NO} AS shop_no, p.status, p.approval_status, p.buyer_name, p.buyer_member_id, p.booking_cancelled_at,
-          ${ACTIVE_BOOKING} AS has_active_booking,
-          EXISTS (SELECT 1 FROM ${TABLE} r WHERE r.site_id = p.site_id AND r.shop_no = ${SHOP_NO} AND ${HOLD}) AS has_hold
+          ${ACTIVE_BOOKING} AS has_active_booking, hold.has_paid, hold.has_checkout, hold.has_hold
         FROM plots p JOIN sites s ON s.id = p.site_id
+        CROSS JOIN LATERAL (
+          SELECT bool_or(r.status = 'PENDING' AND r.paid_at IS NOT NULL AND r.razorpay_payment_id IS NOT NULL) AS has_paid,
+            bool_or(r.status IN ('CREATING','CHECKOUT')) AS has_checkout, count(*) > 0 AS has_hold
+          FROM ${TABLE} r WHERE r.site_id = p.site_id AND r.shop_no = ${SHOP_NO} AND ${HOLD}
+        ) hold
         WHERE ${CURRENT_SHOP} AND s.name = $2`, [NAYA_SITE_ID, NAYA_SITE_NAME]),
       gateway.enabled ? reviewer(db) : null,
       getNayaWebsitePaymentAmount(db),
@@ -124,12 +128,20 @@ export function createNayaShopBookingService({ db = pool, gateway = createNayaRa
     for (const row of rows) {
       if (!validShop(row.shop_no)) continue;
       const status = row.status?.trim().toUpperCase();
-      const availability = ['BOOKED', 'REGISTRY'].includes(status) || row.has_active_booking
-        ? 'booked' : plotIsAvailable(row) ? (row.has_hold ? 'pending' : 'available') : 'unavailable';
-      byShop.set(row.shop_no, byShop.has(row.shop_no) ? 'unavailable' : availability);
+      const entry = { id: row.shop_no, status: 'unavailable' };
+      if (!byShop.has(row.shop_no)) {
+        if (['BOOKED', 'REGISTRY'].includes(status) || row.has_active_booking) {
+          entry.status = 'booked';
+        } else if (plotIsAvailable(row)) {
+          if (row.has_paid) entry.status = 'pending';
+          else if (!row.has_hold) entry.status = 'available';
+          else if (row.has_checkout) entry.checkoutHeld = true;
+        }
+      }
+      byShop.set(row.shop_no, entry);
     }
     return {
-      shops: Array.from(byShop, ([id, status]) => ({ id, status })).sort((a, b) => a.id - b.id),
+      shops: Array.from(byShop.values()).sort((a, b) => a.id - b.id),
       bookingEnabled: Boolean(reviewerId) && isWebsitePaymentAmount(amount),
       amount: isWebsitePaymentAmount(amount) ? amount : null,
       currency: CURRENCY,
