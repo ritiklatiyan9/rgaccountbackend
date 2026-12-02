@@ -251,15 +251,19 @@ test("shop installment sequence waits for all three approvals, then uses the upc
   const penalty = await createAccountWhatsAppTemplate(admin, {
     site_id: 1, event: "INSTALLMENT_OVERDUE", title: "Penalty", body: "Your grace period has ended. Contact the Accounts Office.",
   }, { db, transport: localTransport("PENDING") });
-  const request = { state: "awaiting_approval", upcoming_template: upcoming.name, grace_template: grace.name, penalty_template: penalty.name };
+  const previous = await apply(db, "INSTALLMENT_OVERDUE");
+  const request = { state: "awaiting_approval", upcoming_template: upcoming.name, grace_template: grace.name,
+    penalty_template: penalty.name, previous_penalty_template: previous.name };
   await pg.query("INSERT INTO application_settings(site_id,setting_key,setting_value,updated_by) VALUES(1,$1,$2,1)",
     [INSTALLMENT_SCHEDULE_KEY, request]);
   await activateApprovedInstallmentSchedules(db);
   assert.equal(await scheduleAccountWhatsAppReminders({ db }), 0);
-  assert.equal(await scheduleAccountWhatsAppOverdue({ db }), 0);
+  const readPenalty = async () => (await pg.query("SELECT enabled,template_name FROM account_whatsapp_stage_settings WHERE event='INSTALLMENT_OVERDUE'")).rows[0];
+  assert.deepEqual(await readPenalty(), { enabled: true, template_name: previous.name });
   await pg.query("UPDATE account_whatsapp_templates SET status='APPROVED' WHERE id=$1", [penalty.id]);
   await activateApprovedInstallmentSchedules(db);
   await activateApprovedInstallmentSchedules(db);
+  assert.deepEqual(await readPenalty(), { enabled: true, template_name: penalty.name });
   assert.equal(await scheduleAccountWhatsAppReminders({ db }), 4);
   assert.equal(await scheduleAccountWhatsAppReminders({ db }), 0);
   assert.equal(await scheduleAccountWhatsAppOverdue({ db }), 1);

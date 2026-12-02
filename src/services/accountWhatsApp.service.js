@@ -526,8 +526,7 @@ async function activeInstallmentSchedule(siteId, db) {
   return rows[0]?.setting_value;
 }
 
-// Apply all three versions in one transaction after Meta approves them. The
-// prior penalty stage is paused when the administrator requests this schedule.
+// Apply all three versions in one transaction after Meta approves them.
 export async function activateApprovedInstallmentSchedules(db = pool) {
   const { rows: requests } = await db.query(
     "SELECT site_id FROM application_settings WHERE setting_key=$1 AND setting_value->>'state'='awaiting_approval'",
@@ -565,11 +564,12 @@ export async function activateApprovedInstallmentSchedules(db = pool) {
         return;
       }
       const { rows: stages } = await client.query(
-        `SELECT event,enabled FROM account_whatsapp_stage_settings WHERE site_id=$1
+        `SELECT event,enabled,template_name FROM account_whatsapp_stage_settings WHERE site_id=$1
           AND event IN ('INSTALLMENT_DUE','SHOP_INSTALLMENT_REMINDER','INSTALLMENT_OVERDUE') FOR UPDATE`,
         [siteId],
       );
-      if (stages.some(stage => stage.enabled)) return;
+      if (stages.some(stage => stage.enabled && (stage.event !== "INSTALLMENT_OVERDUE"
+          || stage.template_name !== request.schedule.previous_penalty_template))) return;
       await client.query(
         `INSERT INTO account_whatsapp_stage_settings(site_id,event,enabled,template_name,lead_days,enabled_at,updated_by)
           VALUES($1,'INSTALLMENT_DUE',true,$2,$4,now(),$5),($1,'INSTALLMENT_OVERDUE',true,$3,0,now(),$5)
