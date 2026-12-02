@@ -274,6 +274,8 @@
     "migrate:pool-money": "node src/migrations/238_pool_money.js",
     "test:pool-money": "node --test test/pool-money*.test.mjs test/pool-daybook-reporting-db.test.mjs",
     "migrate:commercial-shops": "node src/migrations/239_commercial_shop_units.js",
+    "migrate:naya-website-shop-bookings": "node src/migrations/261_naya_website_shop_bookings.js && node src/migrations/262_naya_website_shop_webhooks.js",
+    "dev:naya-baazar": "node scripts/naya-baazar-preview.mjs",
     "test:commercial-shops": "node --test test/project-profile.test.mjs test/commercial-shop-units-db.test.mjs test/registry-size.test.mjs",
     "dev:pool-money-preview": "node scripts/pool-money-preview.mjs",
     "test:bank-accounts": "node --test test/bank-account-running-balance.test.mjs",

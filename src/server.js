@@ -31,6 +31,9 @@ import { up as migrateSiteCashReceipts } from './migrations/255_site_cash_receip
 import { up as migrateSiteMoneyTransfers } from './migrations/256_site_money_transfers.js';
 import { up as migrateSiteTransferLedgers } from './migrations/257_site_transfer_ledgers.js';
 import { up as migrateShopAgreementPrints } from './migrations/260_shop_agreement_prints.js';
+import { up as migrateNayaShopBookings } from './migrations/261_naya_website_shop_bookings.js';
+import { up as migrateNayaShopWebhooks } from './migrations/262_naya_website_shop_webhooks.js';
+import { startNayaShopReconciliation } from './services/nayaShopBooking.service.js';
 import 'dotenv/config';
 import http from 'http';
 import app from './app.js';
@@ -70,6 +73,7 @@ const PORT = process.env.PORT || 3000;
 
 const server = http.createServer(app);
 let backupWorkerSupervisor;
+let stopNayaReconciliation;
 
 // Initialize Socket.io attached to the native HTTP server
 if (!backupMaintenanceEnabled()) initSocket(server);
@@ -129,6 +133,8 @@ connectDB().then(async () => {
   await migrateSiteMoneyTransfers(pool);
   await migrateSiteTransferLedgers(pool);
   await migrateShopAgreementPrints(pool);
+  await migrateNayaShopBookings(pool);
+  await migrateNayaShopWebhooks(pool);
   const constructionStartup = await ensureConstructionStartup(pool);
   console.log(constructionStartup.current
     ? '[startup] Construction schema current; installed migrations skipped'
@@ -151,6 +157,7 @@ connectDB().then(async () => {
     startAccountWhatsAppCampaignWorker();
     startAccountWhatsAppInboundWorker();
     startWalletImprestNotificationRunner();
+    stopNayaReconciliation = startNayaShopReconciliation();
   } else console.log('Backup maintenance mode: business APIs, sockets and reminder schedulers are paused.');
 }).catch(err => {
   console.error('Backend startup failed', err);
@@ -159,6 +166,7 @@ connectDB().then(async () => {
 
 const shutdown = (signal) => {
   console.log(`${signal} received — shutting down`);
+  stopNayaReconciliation?.();
   stopComplianceScheduler();
   stopEventReminderScheduler();
   stopDriveShareRunner();

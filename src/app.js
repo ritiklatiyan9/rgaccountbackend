@@ -16,6 +16,7 @@ import { transactionTimeMiddleware } from './services/transactionTime.service.js
 import backupMaintenanceMiddleware from './middlewares/backupMaintenance.middleware.js';
 import { createLiveChanges } from './middlewares/liveChanges.middleware.js';
 import { transactionDocumentationMiddleware } from './middlewares/transactionDocumentation.middleware.js';
+import nayaShopBookingRoutes from './routes/nayaShopBooking.routes.js';
 
 const app = express();
 
@@ -26,6 +27,9 @@ app.use(helmet());
 app.use(morgan('combined', { skip: (req) => req.path.startsWith('/public/drive-documents/') }));
 app.use(cors());
 app.use(backupMaintenanceMiddleware);
+// Razorpay validates the original request bytes. Public booking capabilities
+// and customer data also bypass the generic authenticated audit logger.
+app.use('/public/naya-baazar', nayaShopBookingRoutes);
 app.use(express.json({ limit: '25mb' }));
 app.use(express.urlencoded({ extended: true, limit: '25mb' }));
 app.use(transactionAttributionMiddleware);
