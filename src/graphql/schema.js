@@ -570,6 +570,14 @@ const PlotCoApplicantType = new GraphQLObjectType({ name: 'PlotCoApplicant', fie
   phone: { type: GraphQLString }, aadhar_no: { type: GraphQLString }, pan_no: { type: GraphQLString }, kyc_status: { type: GraphQLString },
 } });
 
+const PlotInstallmentSummaryType = new GraphQLObjectType({
+  name: 'PlotInstallmentSummary',
+  fields: {
+    amount:      { type: GraphQLFloat },
+    paid_amount: { type: GraphQLFloat },
+  },
+});
+
 const PlotType = new GraphQLObjectType({
   name: 'Plot',
   fields: {
@@ -616,6 +624,7 @@ const PlotType = new GraphQLObjectType({
     discount_amount:     { type: GraphQLFloat },
     plc_charges:         { type: GraphQLFloat },
     installments_enabled: { type: GraphQLBoolean },
+    installment_summary: { type: new GraphQLList(PlotInstallmentSummaryType) },
     full_payment_due:    { type: GraphQLBoolean },
     interest_enabled:    { type: GraphQLBoolean },
     interest_rate:       { type: GraphQLFloat },
@@ -1383,7 +1392,7 @@ const QueryType = new GraphQLObjectType({
         const canViewAll = ['admin', 'super_admin'].includes(ctx.user?.role)
           || ctx.permissions?.get('plot_payments')?.can_view_all === true;
         const creatorId = canViewAll ? (createdBy || null) : Number(ctx.user.id);
-        const key = `plots:pageData:${id}:creator:${creatorId || 'all'}`;
+        const key = `plots:pageData:${id}:creator:${creatorId || 'all'}:installments`;
         const useCache = ctx.cachePlotPage !== false && cacheEnabled();
         const generation = getCacheGeneration();
 

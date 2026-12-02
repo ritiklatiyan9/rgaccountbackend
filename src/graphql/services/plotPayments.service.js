@@ -1,6 +1,7 @@
 import { PLOT_CO_APPLICANTS_JOIN, PLOT_CO_APPLICANTS_SELECT } from '../../services/plotCoApplicants.service.js';
 import { attachModuleChequeDates } from '../../services/chequeDates.service.js';
 import { poolReturnReceiptSql } from '../../services/poolMoney.service.js';
+import { allocateInstallmentPayments } from '../../services/installmentAllocation.service.js';
 import { hasRelations } from '../../utils/schemaProbe.js';
 /**
  * Plot Payments GraphQL Service
@@ -16,7 +17,7 @@ const PIP_POSTS = `financial_transaction_posts('credit', pip.status, pip.payment
  * Fetch all plots for a site with payment aggregates in a SINGLE query
  * using LEFT JOIN + GROUP BY instead of 6 correlated subqueries per row.
  */
-export async function getPlotsWithTotals(siteId, creatorId = null) {
+export async function getPlotsWithTotals(siteId, creatorId = null, { includeInstallments = false } = {}) {
   // Per-plot RECEIVED = plot_payments + plot_installment_payments (both across
   // every payment mode). Two LATERAL joins keep the query readable; the final
   // `total_received`, `received_bank` and `received_cash` are the sum of each
@@ -45,6 +46,8 @@ export async function getPlotsWithTotals(siteId, creatorId = null) {
         AS received_cash,
       COALESCE(pp_agg.payment_count, 0)::int + COALESCE(ip_agg.payment_count, 0)::int
         AS payment_count,
+      ${includeInstallments ? `COALESCE(pp_agg.total_received, 0) AS generic_paid,
+      schedule.installments AS installment_schedule,` : ''}
       COALESCE(pp_agg.payment_buyer_names, '')  AS payment_buyer_names,
       COALESCE(pp_agg.payment_booked_bys, '')   AS payment_booked_bys
     FROM plots p
@@ -94,6 +97,21 @@ export async function getPlotsWithTotals(siteId, creatorId = null) {
       WHERE pip.plot_id = p.id
         AND ($2::text IS NULL OR pip.created_by = ANY(string_to_array($2::text, ',')::int[]))
     ) ip_agg ON true
+    ${includeInstallments ? `LEFT JOIN LATERAL (
+      SELECT jsonb_agg(to_jsonb(inst) ORDER BY inst.sort_order, inst.due_date, inst.id) AS installments
+      FROM (
+        SELECT pi.id, pi.amount, pi.sort_order, pi.due_date,
+          (SELECT SUM(pip.amount)
+           FROM plot_installment_payments pip
+           WHERE pip.installment_id = pi.id AND pip.plot_id = p.id
+             AND ($2::text IS NULL OR pip.created_by = ANY(string_to_array($2::text, ',')::int[]))
+             AND ${PIP_POSTS}) AS direct_paid
+        FROM plot_installments pi
+        WHERE pi.plot_id = p.id
+        ORDER BY pi.sort_order, pi.due_date, pi.id
+        LIMIT 4
+      ) inst
+    ) schedule ON true` : ''}
     ${PLOT_BUYER_MEMBER_JOIN}
     ${PLOT_BUYER_KYC_JOIN}
       ${PLOT_CO_APPLICANTS_JOIN}
@@ -101,7 +119,16 @@ export async function getPlotsWithTotals(siteId, creatorId = null) {
     ORDER BY p.plot_no ASC
   `;
   const { rows } = await pool.query(query, [siteId, creatorId]);
-  return rows;
+  if (!includeInstallments) return rows;
+  return rows.map(({ installment_schedule: schedule, generic_paid: genericPaid, ...plot }) => {
+    const installments = schedule ?? [];
+    const directPaidByInstallment = new Map(installments.map(inst => [inst.id, inst.direct_paid]));
+    const allocation = allocateInstallmentPayments(installments, { genericPaid, directPaidByInstallment });
+    return {
+      ...plot,
+      installment_summary: allocation.installments.map(({ amount, paid_amount }) => ({ amount, paid_amount })),
+    };
+  });
 }
 
 /**
@@ -202,7 +229,7 @@ export async function getPlotPageData(siteId, creatorId = null) {
   `;
 
   const [plots, autocomplete] = await Promise.all([
-    getPlotsWithTotals(siteId, creatorId),
+    getPlotsWithTotals(siteId, creatorId, { includeInstallments: true }),
     getPlotAutocomplete(siteId, creatorId),
   ]);
 

@@ -66,7 +66,8 @@ test('real report SQL includes plot and installment receipts, excludes uncleared
     CREATE TABLE bookings(id int, plot_id int, site_id int, client_member_id int, status text);
     CREATE TABLE kyc_cases(id int, client_member_id int, site_id int, status text, updated_at timestamptz);
     CREATE TABLE plot_payments(id int, plot_id int, created_by int, amount numeric, status text, payment_type text, cheque_status text, buyer_name text, booked_by text);
-    CREATE TABLE plot_installment_payments(id int, plot_id int, created_by int, amount numeric, status text, payment_mode text, cheque_status text);
+    CREATE TABLE plot_installments(id int, plot_id int, amount numeric, sort_order int, due_date date);
+    CREATE TABLE plot_installment_payments(id int, plot_id int, created_by int, amount numeric, status text, payment_mode text, cheque_status text, installment_id int);
     CREATE TABLE plot_registries(id int, site_id int, plot_id int, plot_no text);
     CREATE TABLE plot_registry_payments(id int, registry_id int, created_by int, amount numeric, source_plot_payment_id int, payment_mode text, status text, cheque_status text);
     INSERT INTO plots VALUES (1,1,'A1','NEW','Buyer',NULL,'2026-10-01'), (2,2,'A1','NEW','Foreign buyer',NULL,'2026-10-01');
@@ -78,9 +79,12 @@ test('real report SQL includes plot and installment receipts, excludes uncleared
       (5,1,7,-20,'approved','CASH',NULL,NULL,NULL),
       (6,1,7,600,'rejected','BANK',NULL,NULL,NULL),
       (7,2,7,700,'approved','BANK',NULL,NULL,NULL);
+    INSERT INTO plot_installments VALUES
+      (13,1,240,2,'2026-11-01'), (11,1,200,1,'2026-10-01'), (12,1,250,2,'2026-10-15'),
+      (14,1,300,3,'2026-12-01'), (15,1,400,4,'2027-01-01');
     INSERT INTO plot_installment_payments VALUES
-      (1,1,7,50,'pending','CASH',NULL), (2,1,8,60,'approved','UPI',NULL),
-      (3,1,7,90,'approved','CHEQUE','BOUNCED');
+      (1,1,7,50,'pending','CASH',NULL,14), (2,1,8,60,'approved','UPI',NULL,14),
+      (3,1,7,90,'approved','CHEQUE','BOUNCED',12);
     INSERT INTO plot_registries VALUES(1,1,1,'A1');
     INSERT INTO plot_registry_payments VALUES
       (1,1,7,400,4,'CHEQUE','approved','CLEARED'), (2,1,8,25,NULL,'BANK','approved',NULL);
@@ -99,4 +103,17 @@ test('real report SQL includes plot and installment receipts, excludes uncleared
   assert.equal(Number(self[0].registry_bank_received), 400);
   assert.equal(Number((await getPlotsWithTotals(1, '7,8'))[0].total_received), 790);
   assert.equal(Number((await getPlotsWithTotals(1, 9))[0].total_received), 0);
+
+  const register = { includeInstallments: true };
+  const [allInstallments] = await getPlotsWithTotals(1, null, register);
+  assert.deepEqual(allInstallments.installment_summary, [
+    { amount: 200, paid_amount: 200 },
+    { amount: 250, paid_amount: 250 },
+    { amount: 240, paid_amount: 230 },
+    { amount: 300, paid_amount: 110 },
+  ]);
+  const [selfInstallments] = await getPlotsWithTotals(1, 7, register);
+  assert.deepEqual(selfInstallments.installment_summary.map(row => row.paid_amount), [200, 250, 30, 50]);
+  const [noSchedule] = await getPlotsWithTotals(2, 7, register);
+  assert.deepEqual(noSchedule.installment_summary, []);
 });
