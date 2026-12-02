@@ -30,6 +30,8 @@ import {
   scheduleAccountWhatsAppReminders,
   scheduleAccountWhatsAppOverdue,
   activateRequestedOverdueTemplates,
+  activateApprovedInstallmentSchedules,
+  INSTALLMENT_SCHEDULE_KEY,
   startAccountWhatsAppWorker,
   stopAccountWhatsAppWorker,
   listAccountWhatsAppRemoteTemplates,
@@ -222,6 +224,51 @@ test('Naya-style shop notice never applies to plots and sends once per shop acro
   await drainAccountWhatsApp({ db, send: async (...args) => { sent.push(args); return 'accepted-shop'; } });
   assert.equal(sent.length, 1);
   assert.equal(await scheduleAccountWhatsAppOverdue({ db }), 0);
+});
+
+test("shop installment sequence waits for all three approvals, then uses the upcoming, grace and day-16 templates", async t => {
+  const { pg, db } = await fixture(t);
+  await up(db);
+  await pg.exec(`
+    ALTER TABLE users ADD COLUMN role text DEFAULT 'admin';
+    ALTER TABLE users ADD COLUMN organization_id integer DEFAULT 1;
+    ALTER TABLE users ADD COLUMN is_active boolean DEFAULT true;
+    ALTER TABLE application_settings ADD COLUMN updated_by integer;
+    ALTER TABLE plots ADD COLUMN unit_type text DEFAULT 'shop';
+    UPDATE plot_installments SET due_date=(now() AT TIME ZONE 'Asia/Kolkata')::date+7 WHERE id=50;
+    INSERT INTO plot_installments
+      SELECT id,20,'Installment '||id,5000,(now() AT TIME ZONE 'Asia/Kolkata')::date+relative_day,id
+      FROM (VALUES (51,8),(52,0),(53,-1),(54,-15),(55,-16),(56,-17),(57,-16)) dates(id,relative_day);
+    INSERT INTO application_settings(site_id,setting_key,setting_value)
+      VALUES(1,'installment_overdue_notice_policy_v1','{"enabled":true,"kind":"shop_price_increase","amount":50000,"frequency":"once_per_shop"}');
+  `);
+  const upcoming = await createAccountWhatsAppTemplate(admin, {
+    site_id: 1, event: "INSTALLMENT_DUE", title: "Upcoming", body: "Your installment is due on {due_date}. Contact the Accounts Office.",
+  }, { db, transport: localTransport() });
+  const grace = await createAccountWhatsAppTemplate(admin, {
+    site_id: 1, event: "INSTALLMENT_DUE", title: "Grace", body: "Your installment was due on {due_date}. Contact the Accounts Office.",
+  }, { db, transport: localTransport() });
+  const penalty = await createAccountWhatsAppTemplate(admin, {
+    site_id: 1, event: "INSTALLMENT_OVERDUE", title: "Penalty", body: "Your grace period has ended. Contact the Accounts Office.",
+  }, { db, transport: localTransport("PENDING") });
+  const request = { state: "awaiting_approval", upcoming_template: upcoming.name, grace_template: grace.name, penalty_template: penalty.name };
+  await pg.query("INSERT INTO application_settings(site_id,setting_key,setting_value,updated_by) VALUES(1,$1,$2,1)",
+    [INSTALLMENT_SCHEDULE_KEY, request]);
+  await activateApprovedInstallmentSchedules(db);
+  assert.equal(await scheduleAccountWhatsAppReminders({ db }), 0);
+  assert.equal(await scheduleAccountWhatsAppOverdue({ db }), 0);
+  await pg.query("UPDATE account_whatsapp_templates SET status='APPROVED' WHERE id=$1", [penalty.id]);
+  await activateApprovedInstallmentSchedules(db);
+  await activateApprovedInstallmentSchedules(db);
+  assert.equal(await scheduleAccountWhatsAppReminders({ db }), 4);
+  assert.equal(await scheduleAccountWhatsAppReminders({ db }), 0);
+  assert.equal(await scheduleAccountWhatsAppOverdue({ db }), 1);
+  assert.equal(await scheduleAccountWhatsAppOverdue({ db }), 0);
+  const sent = [];
+  await drainAccountWhatsApp({ db, send: async (_phone, name) => { sent.push(name); return "mock-accepted"; } });
+  assert.deepEqual(sent, [upcoming.name, upcoming.name, grace.name, grace.name, penalty.name]);
+  const { rows } = await pg.query("SELECT ref_id FROM account_whatsapp_messages WHERE status='SENT' ORDER BY ref_id");
+  assert.deepEqual(rows.map(row => Number(row.ref_id)), [50, 52, 53, 54, 55]);
 });
 
 test('only the explicitly requested approved overdue version activates; pausing cancels a pending request', async (t) => {

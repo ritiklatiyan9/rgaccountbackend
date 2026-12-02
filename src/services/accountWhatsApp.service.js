@@ -68,8 +68,14 @@ const isShopReminderTemplate = (template) =>
   isBilingualShopReminder(template.body);
 const shopReminderKey = (installmentId, day) =>
   `${SHOP_INSTALLMENT_REMINDER}:${installmentId}:${day}`;
+export const INSTALLMENT_SCHEDULE_KEY = "account_whatsapp_installment_schedule_v1";
+const INSTALLMENT_NOTICE_LEAD_DAYS = 7;
+const INSTALLMENT_NOTICE_GRACE_DAYS = 15;
+const dailyInstallmentKey = (installmentId, day) => `INSTALLMENT_DUE:${installmentId}:daily:${day}`;
+const installmentDayOffset = (dueDate, day) =>
+  (Date.parse(day) - Date.parse(indiaDate(dueDate))) / 86400000;
 function isShopReminderDay(dueDate, day) {
-  const daysAfterDue = (Date.parse(day) - Date.parse(indiaDate(dueDate))) / 86400000;
+  const daysAfterDue = installmentDayOffset(dueDate, day);
   return daysAfterDue >= -SHOP_REMINDER_LEAD_DAYS && daysAfterDue <= SHOP_REMINDER_GRACE_DAYS;
 }
 const titleFor = (title) => {
@@ -512,6 +518,74 @@ async function transaction(db, siteId, action) {
     client.release();
   }
 }
+async function activeInstallmentSchedule(siteId, db) {
+  const { rows } = await db.query(
+    "SELECT setting_value FROM application_settings WHERE site_id=$1 AND setting_key=$2 AND setting_value->>'state'='active'",
+    [siteId, INSTALLMENT_SCHEDULE_KEY],
+  );
+  return rows[0]?.setting_value;
+}
+
+// Apply all three versions in one transaction after Meta approves them. The
+// prior penalty stage is paused when the administrator requests this schedule.
+export async function activateApprovedInstallmentSchedules(db = pool) {
+  const { rows: requests } = await db.query(
+    "SELECT site_id FROM application_settings WHERE setting_key=$1 AND setting_value->>'state'='awaiting_approval'",
+    [INSTALLMENT_SCHEDULE_KEY],
+  );
+  for (const { site_id: siteId } of requests) {
+    await transaction(db, siteId, async client => {
+      const { rows: [request] } = await client.query(
+        `SELECT a.setting_value AS schedule,a.updated_by FROM application_settings a
+          JOIN sites s ON s.id=a.site_id JOIN users u ON u.id=a.updated_by AND u.organization_id=s.organization_id
+          WHERE a.site_id=$1 AND a.setting_key=$2 AND a.setting_value->>'state'='awaiting_approval'
+            AND u.is_active AND u.role IN ('admin','super_admin') FOR UPDATE OF a`,
+        [siteId, INSTALLMENT_SCHEDULE_KEY],
+      );
+      if (!request) return;
+      const { upcoming_template, grace_template, penalty_template } = request.schedule;
+      const policy = await loadOverduePolicy(siteId, client);
+      if (policy?.kind !== "shop_price_increase" || policy.amount !== 50000 || policy.frequency !== "once_per_shop") return;
+      const templates = [upcoming_template, grace_template, penalty_template];
+      const { rows: approved } = await client.query(
+        `SELECT 1 FROM account_whatsapp_templates WHERE site_id=$1 AND status='APPROVED' AND category='UTILITY'
+          AND archived_at IS NULL AND meta_template_id IS NOT NULL AND NOT has_document
+          AND ((event='INSTALLMENT_DUE' AND name IN ($2,$3)) OR (event='INSTALLMENT_OVERDUE' AND name=$4))
+          FOR SHARE`,
+        [siteId, ...templates],
+      );
+      if (approved.length !== templates.length) {
+        if (!request.schedule.worker_checked_at) {
+          await client.query(
+            `UPDATE application_settings SET setting_value=setting_value || jsonb_build_object('worker_checked_at',now())
+              WHERE site_id=$1 AND setting_key=$2`,
+            [siteId, INSTALLMENT_SCHEDULE_KEY],
+          );
+        }
+        return;
+      }
+      const { rows: stages } = await client.query(
+        `SELECT event,enabled FROM account_whatsapp_stage_settings WHERE site_id=$1
+          AND event IN ('INSTALLMENT_DUE','SHOP_INSTALLMENT_REMINDER','INSTALLMENT_OVERDUE') FOR UPDATE`,
+        [siteId],
+      );
+      if (stages.some(stage => stage.enabled)) return;
+      await client.query(
+        `INSERT INTO account_whatsapp_stage_settings(site_id,event,enabled,template_name,lead_days,enabled_at,updated_by)
+          VALUES($1,'INSTALLMENT_DUE',true,$2,$4,now(),$5),($1,'INSTALLMENT_OVERDUE',true,$3,0,now(),$5)
+          ON CONFLICT(site_id,event) DO UPDATE SET enabled=true,template_name=excluded.template_name,
+            lead_days=excluded.lead_days,enabled_at=excluded.enabled_at,updated_by=excluded.updated_by,updated_at=now()`,
+        [siteId, upcoming_template, penalty_template, INSTALLMENT_NOTICE_LEAD_DAYS, request.updated_by],
+      );
+      await client.query(
+        `UPDATE application_settings SET setting_value=jsonb_set(setting_value,'{state}','"active"'),updated_at=now()
+          WHERE site_id=$1 AND setting_key=$2`,
+        [siteId, INSTALLMENT_SCHEDULE_KEY],
+      );
+    });
+  }
+}
+
 async function stageSettings(siteId, event, db) {
   return (
     (
@@ -953,6 +1027,12 @@ export async function saveAccountWhatsAppStage(
     if (event === 'INSTALLMENT_OVERDUE') await client.query(
       'DELETE FROM application_settings WHERE site_id=$1 AND setting_key=$2', [siteId, PENDING_OVERDUE_TEMPLATE_KEY],
     );
+    if (["INSTALLMENT_DUE", SHOP_INSTALLMENT_REMINDER, "INSTALLMENT_OVERDUE"].includes(event)) {
+      await client.query(
+        "DELETE FROM application_settings WHERE site_id=$1 AND setting_key=$2 AND setting_value->>'state'='awaiting_approval'",
+        [siteId, INSTALLMENT_SCHEDULE_KEY],
+      );
+    }
     return (
       await client.query(
         `UPDATE account_whatsapp_stage_settings SET enabled=$3,template_name=$4,lead_days=$5,
@@ -1378,6 +1458,9 @@ const CLIENT_PREDICATE = `'CLIENT'=ANY(COALESCE(m.member_types,ARRAY[m.member_ty
 const PLOT_CLIENT_PREDICATE = `'CLIENT'=ANY(COALESCE(plot_buyer.member_types,ARRAY[plot_buyer.member_type])) AND UPPER(COALESCE(to_jsonb(plot_buyer)->>'status','ACTIVE'))='ACTIVE'`;
 const ACTIVE_INSTALLMENT_PLOT = `UPPER(TRIM(p.status)) IN ('BOOKED','REGISTRY') AND LOWER(COALESCE(to_jsonb(p)->>'approval_status',''))='approved' AND UPPER(COALESCE(to_jsonb(p)->>'plot_tag','')) <> 'OLD'`;
 const SHOP_INSTALLMENT_PLOT = `LOWER(COALESCE(to_jsonb(p)->>'unit_type',''))='shop'`;
+const INSTALLMENT_SCHEDULE_JOIN = `LEFT JOIN application_settings schedule ON schedule.site_id=p.site_id
+  AND schedule.setting_key='${INSTALLMENT_SCHEDULE_KEY}' AND schedule.setting_value->>'state'='active'
+  AND ${SHOP_INSTALLMENT_PLOT}`;
 const ACTIVE_OVERDUE_PLOT = `UPPER(TRIM(p.status)) IN ('BOOKED','REGISTRY','UNDER CANCELLATION') AND LOWER(COALESCE(to_jsonb(p)->>'approval_status',''))='approved' AND UPPER(COALESCE(to_jsonb(p)->>'plot_tag','')) <> 'OLD'`;
 /** Re-read canonical records at delivery. Hooks never supply phone numbers, amounts or template parameters. */
 export async function loadAccountWhatsAppContext(
@@ -1642,17 +1725,22 @@ export async function scheduleAccountWhatsAppReminders({
   // through them so an early page of paid clients cannot starve later clients.
   while (true) {
     const { rows } = await db.query(
-      `SELECT pi.id,p.site_id,pi.due_date::text,s.event
+      `SELECT pi.id,p.site_id,pi.due_date::text,s.event,schedule.site_id IS NOT NULL AS daily_sequence
       FROM plot_installments pi JOIN plots p ON p.id=pi.plot_id AND p.installments_enabled
+      ${INSTALLMENT_SCHEDULE_JOIN}
       JOIN account_whatsapp_stage_settings s ON s.site_id=p.site_id AND s.enabled AND s.template_name IS NOT NULL
-        AND s.event=CASE WHEN ${SHOP_INSTALLMENT_PLOT} AND EXISTS (
+        AND s.event=CASE WHEN schedule.site_id IS NULL AND ${SHOP_INSTALLMENT_PLOT} AND EXISTS (
           SELECT 1 FROM account_whatsapp_stage_settings daily
           WHERE daily.site_id=p.site_id AND daily.event=$3 AND daily.enabled
         ) THEN $3 ELSE 'INSTALLMENT_DUE' END
       JOIN account_whatsapp_templates t ON t.name=s.template_name AND t.site_id=s.site_id AND t.event=s.event
       WHERE ${ACTIVE_INSTALLMENT_PLOT} AND pi.id>$1 AND s.enabled_at IS NOT NULL
       AND (
-        (s.event='INSTALLMENT_DUE' AND pi.due_date=$4::date+s.lead_days
+        (schedule.site_id IS NOT NULL AND s.template_name=schedule.setting_value->>'upcoming_template'
+          AND t.status='APPROVED' AND t.archived_at IS NULL
+          AND $4::date >= (s.enabled_at AT TIME ZONE 'Asia/Kolkata')::date
+          AND pi.due_date BETWEEN $4::date-${INSTALLMENT_NOTICE_GRACE_DAYS} AND $4::date+${INSTALLMENT_NOTICE_LEAD_DAYS})
+        OR (schedule.site_id IS NULL AND s.event='INSTALLMENT_DUE' AND pi.due_date=$4::date+s.lead_days
           AND pi.due_date >= (s.enabled_at AT TIME ZONE 'Asia/Kolkata')::date)
         OR (s.event=$3 AND t.status='APPROVED' AND t.archived_at IS NULL
           AND $4::date >= (s.enabled_at AT TIME ZONE 'Asia/Kolkata')::date
@@ -1660,8 +1748,9 @@ export async function scheduleAccountWhatsAppReminders({
       )
       AND NOT EXISTS(
         SELECT 1 FROM account_whatsapp_messages w WHERE w.site_id=p.site_id AND (
-          w.dedupe_key=s.event || ':' || pi.id::text || ':' ||
-            CASE WHEN s.event=$3 THEN $4::date::text ELSE pi.due_date::text END
+          w.dedupe_key=s.event || ':' || pi.id::text || ':' || CASE
+            WHEN schedule.site_id IS NOT NULL THEN 'daily:' || $4::date::text
+            WHEN s.event=$3 THEN $4::date::text ELSE pi.due_date::text END
           OR (s.event=$3 AND w.event='INSTALLMENT_DUE' AND w.ref_id=pi.id
             AND w.status IN ('SENDING','SENT','FAILED')
             AND (w.created_at AT TIME ZONE 'Asia/Kolkata')::date=$4::date)
@@ -1671,7 +1760,7 @@ export async function scheduleAccountWhatsAppReminders({
       [cursor, limit, SHOP_INSTALLMENT_REMINDER, day, SHOP_REMINDER_GRACE_DAYS, SHOP_REMINDER_LEAD_DAYS],
     );
     for (const row of rows) {
-      const key = row.event === SHOP_INSTALLMENT_REMINDER
+      const key = row.daily_sequence ? dailyInstallmentKey(row.id, day) : row.event === SHOP_INSTALLMENT_REMINDER
         ? shopReminderKey(row.id, day)
         : `INSTALLMENT_DUE:${row.id}:${row.due_date}`;
       const result = await queueAccountWhatsApp(row.event, row.id, {
@@ -1687,7 +1776,7 @@ export async function scheduleAccountWhatsAppReminders({
   return queued;
 }
 
-/** First overdue day in India time. Never backfill an existing overdue portfolio. */
+/** First day after the applicable grace period. Never backfill notices. */
 export async function scheduleAccountWhatsAppOverdue({ db = pool, scanLimit = 500 } = {}) {
   if ((inTest() || !enabled()) && db === pool) return 0;
   if (!(await accountWhatsAppSchemaReady(db))) return 0;
@@ -1698,11 +1787,16 @@ export async function scheduleAccountWhatsAppOverdue({ db = pool, scanLimit = 50
     const { rows } = await db.query(
       `SELECT pi.id,p.id AS plot_id,p.site_id,pi.due_date::text,a.setting_value AS policy
        FROM plot_installments pi JOIN plots p ON p.id=pi.plot_id AND p.installments_enabled
+       ${INSTALLMENT_SCHEDULE_JOIN}
        JOIN account_whatsapp_stage_settings s ON s.site_id=p.site_id AND s.event='INSTALLMENT_OVERDUE' AND s.enabled AND s.template_name IS NOT NULL
        JOIN application_settings a ON a.site_id=p.site_id AND a.setting_key=$3
        WHERE ${ACTIVE_OVERDUE_PLOT} AND pi.id>$1
-         AND pi.due_date=(now() AT TIME ZONE 'Asia/Kolkata')::date-1
-         AND s.enabled_at IS NOT NULL AND pi.due_date >= (s.enabled_at AT TIME ZONE 'Asia/Kolkata')::date
+         AND s.enabled_at IS NOT NULL
+         AND ((schedule.site_id IS NULL AND pi.due_date=(now() AT TIME ZONE 'Asia/Kolkata')::date-1
+           AND pi.due_date >= (s.enabled_at AT TIME ZONE 'Asia/Kolkata')::date)
+           OR (schedule.site_id IS NOT NULL AND s.template_name=schedule.setting_value->>'penalty_template'
+             AND pi.due_date=(now() AT TIME ZONE 'Asia/Kolkata')::date-${INSTALLMENT_NOTICE_GRACE_DAYS + 1}
+             AND (now() AT TIME ZONE 'Asia/Kolkata')::date >= (s.enabled_at AT TIME ZONE 'Asia/Kolkata')::date))
        ORDER BY pi.id LIMIT $2`, [cursor, limit, OVERDUE_POLICY_KEY],
     );
     for (const row of rows) {
@@ -1787,7 +1881,35 @@ async function deliverLanguage(
     const settings = await stageSettings(row.site_id, row.event, db);
     if (!settings.enabled)
       return end("SKIPPED", "Automation is switched off in WhatsApp Studio");
-    template = await activeTemplate(row.site_id, row.event, db, lang);
+    const data = await loadAccountWhatsAppContext(row.event, row.ref_id, row.site_id, db);
+    if (!data)
+      return end("SKIPPED", "Current record is missing or blocked by payment / completion policy");
+    const dailySequence = row.event === "INSTALLMENT_DUE"
+      && baseKey.startsWith(`INSTALLMENT_DUE:${row.ref_id}:daily:`);
+    const schedule = data.unit_type === "shop" && ["INSTALLMENT_DUE", "INSTALLMENT_OVERDUE"].includes(row.event)
+      ? await activeInstallmentSchedule(row.site_id, db) : null;
+    if (dailySequence) {
+      const today = indiaDate();
+      const offset = installmentDayOffset(data.due_date, today);
+      if (!schedule || settings.template_name !== schedule.upcoming_template || lang !== "en"
+          || baseKey !== dailyInstallmentKey(row.ref_id, today)
+          || !(offset >= -INSTALLMENT_NOTICE_LEAD_DAYS && offset <= INSTALLMENT_NOTICE_GRACE_DAYS))
+        return end("SKIPPED", "The shop installment reminder is outside its current schedule");
+      if (offset > 0) {
+        const { rows } = await db.query(
+          `SELECT * FROM account_whatsapp_templates WHERE site_id=$1 AND event='INSTALLMENT_DUE'
+            AND name=$2 AND status='APPROVED' AND category='UTILITY' AND archived_at IS NULL AND meta_template_id IS NOT NULL`,
+          [row.site_id, schedule.grace_template],
+        );
+        template = rows[0];
+      } else {
+        template = await activeTemplate(row.site_id, row.event, db, lang);
+      }
+    } else {
+      if (schedule && row.event === "INSTALLMENT_DUE")
+        return end("SKIPPED", "Daily reminders replaced this installment notice");
+      template = await activeTemplate(row.site_id, row.event, db, lang);
+    }
     if (!template)
       return end(
         "SKIPPED",
@@ -1807,17 +1929,6 @@ async function deliverLanguage(
         template,
         await transport.get(template.meta_template_id),
       );
-    const data = await loadAccountWhatsAppContext(
-      row.event,
-      row.ref_id,
-      row.site_id,
-      db,
-    );
-    if (!data)
-      return end(
-        "SKIPPED",
-        "Current record is missing or blocked by payment / completion policy",
-      );
     if (
       row.event === "CLIENT_ONBOARDED" &&
       data.kyc_verified &&
@@ -1827,7 +1938,7 @@ async function deliverLanguage(
         "SKIPPED",
         "Client KYC is already verified; this template states KYC Pending.",
       );
-    if (row.event === "INSTALLMENT_DUE") {
+    if (row.event === "INSTALLMENT_DUE" && !dailySequence) {
       if (String(data.unit_type).toLowerCase() === "shop" &&
           (await stageSettings(row.site_id, SHOP_INSTALLMENT_REMINDER, db)).enabled)
         return end("SKIPPED", "Daily shop reminders now cover this installment");
@@ -1852,10 +1963,14 @@ async function deliverLanguage(
     }
     if (row.event === 'INSTALLMENT_OVERDUE') {
       const key = overdueDedupeKey(data.policy, data.installment_id, data.plot_id, data.due_date);
-      const createdDay = Date.parse(indiaDate(new Date(row.created_at)));
-      const firstOverdueDay = Date.parse(indiaDate(data.due_date)) + 86400000;
-      if (baseKey !== key || createdDay !== firstOverdueDay ||
-          !settings.enabled_at || indiaDate(data.due_date) < indiaDate(new Date(settings.enabled_at)))
+      const createdDay = indiaDate(new Date(row.created_at));
+      const firstNoticeDay = schedule ? INSTALLMENT_NOTICE_GRACE_DAYS + 1 : 1;
+      const eligibleSince = schedule ? createdDay : indiaDate(data.due_date);
+      if (baseKey !== key || installmentDayOffset(data.due_date, createdDay) !== firstNoticeDay ||
+          !settings.enabled_at || eligibleSince < indiaDate(new Date(settings.enabled_at)) ||
+          (schedule && (createdDay !== indiaDate() || settings.template_name !== schedule.penalty_template
+            || data.policy.kind !== "shop_price_increase" || data.policy.amount !== 50000
+            || data.policy.frequency !== "once_per_shop")))
         return end('SKIPPED', 'Overdue due date or project penalty policy changed, or installment predates activation');
     }
     phone =
@@ -1924,7 +2039,8 @@ export async function deliverAccountWhatsApp(
 ) {
   const context = { db, send, upload, transport };
   const outcome = await deliverLanguage(row, context);
-  if (!["SENT", "FAILED"].includes(outcome) || row.is_test || row.event === SHOP_INSTALLMENT_REMINDER) return;
+  if (!["SENT", "FAILED"].includes(outcome) || row.is_test || row.event === SHOP_INSTALLMENT_REMINDER
+      || row.dedupe_key?.startsWith(`INSTALLMENT_DUE:${row.ref_id}:daily:`)) return;
   try {
     const settings = await stageSettings(row.site_id, row.event, db);
     if (
@@ -2033,6 +2149,7 @@ export function startAccountWhatsAppWorker(intervalMs = 10_000) {
         lastRefresh = Date.now();
       }
       if (Date.now() - lastSchedule > 60_000) {
+        await activateApprovedInstallmentSchedules();
         await scheduleAccountWhatsAppReminders();
         await scheduleAccountWhatsAppOverdue();
         lastSchedule = Date.now();
