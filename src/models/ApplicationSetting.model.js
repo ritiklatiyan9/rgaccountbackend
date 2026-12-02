@@ -81,8 +81,8 @@ class ApplicationSettingModel {
   }
 
   /** Read an arbitrary JSON setting (not a boolean feature flag). */
-  async getJson(siteId, key, fallback = null) {
-    const { rows } = await pool.query(
+  async getJson(siteId, key, fallback = null, db = pool) {
+    const { rows } = await db.query(
       'SELECT setting_value FROM application_settings WHERE site_id = $1 AND setting_key = $2 LIMIT 1',
       [siteId, key]
     );
@@ -126,8 +126,8 @@ class ApplicationSettingModel {
   }
 
   /** Upsert an arbitrary JSON setting. */
-  async setJson(siteId, key, value, updatedBy) {
-    const { rows } = await pool.query(
+  async setJson(siteId, key, value, updatedBy, db = pool) {
+    const { rows } = await db.query(
       `INSERT INTO application_settings (site_id, setting_key, setting_value, updated_by, updated_at)
        VALUES ($1, $2, $3::jsonb, $4, NOW())
        ON CONFLICT (site_id, setting_key)

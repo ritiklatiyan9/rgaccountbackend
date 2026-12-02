@@ -3,11 +3,9 @@ import pool from '../config/db.js';
 import { emitToUser } from '../config/socket.js';
 import { AVAILABLE_BOOKING_STATUSES } from './plotApproval.service.js';
 import { createNayaRazorpay, nayaOrderReceipt } from './nayaRazorpay.service.js';
+import { getNayaWebsitePaymentAmount, isWebsitePaymentAmount, NAYA_SITE_ID, NAYA_SITE_NAME } from './nayaWebsitePaymentAmount.service.js';
 
-export const NAYA_SITE_ID = 7;
 export const NAYA_APPROVER_ID = 7;
-export const NAYA_BOOKING_AMOUNT = 10_000_000;
-const SITE_NAME = 'Naya Baazar Unn Commercial';
 const CURRENCY = 'INR';
 const TABLE = 'public.naya_website_shop_bookings';
 const WEBHOOKS = 'public.naya_website_shop_webhook_events';
@@ -39,6 +37,9 @@ function orderInput(input) {
   const id = requestId(input?.requestId);
   const shopNo = input.shopId;
   if (!validShop(shopNo)) throw error(400, 'INVALID_SHOP', 'Select a valid shop on the layout.');
+  if (input.quotedAmount !== undefined && !isWebsitePaymentAmount(input.quotedAmount)) {
+    throw error(400, 'INVALID_QUOTED_AMOUNT', 'Refresh the shop layout to see the current payment amount.');
+  }
   const name = typeof input.name === 'string' ? input.name.trim().replace(/\s+/g, ' ') : '';
   const phone = typeof input.phone === 'string' ? input.phone.replace(/[\s()-]/g, '') : '';
   const email = typeof input.email === 'string' ? input.email.trim().toLowerCase() : '';
@@ -49,7 +50,7 @@ function orderInput(input) {
   if (email && (email.length > 254 || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email))) {
     throw error(400, 'INVALID_CUSTOMER', 'Enter a valid email address.');
   }
-  return { id, shopNo, name, phone: phone.slice(-10), email: email || null };
+  return { id, shopNo, name, phone: phone.slice(-10), email: email || null, quotedAmount: input.quotedAmount };
 }
 
 function plotIsAvailable(plot) {
@@ -105,18 +106,19 @@ export function createNayaShopBookingService({ db = pool, gateway = createNayaRa
     const { rows } = await client.query(`SELECT u.id FROM users u JOIN sites s ON s.organization_id = u.organization_id
       WHERE s.id = $1 AND s.name = $2 AND u.id = $3 AND u.is_active
         AND u.role IN ('admin','super_admin')
-        AND lower(regexp_replace(btrim(u.name), '[[:space:]]+', ' ', 'g')) = 'kuldeep tomar'`, [NAYA_SITE_ID, SITE_NAME, NAYA_APPROVER_ID]);
+        AND lower(regexp_replace(btrim(u.name), '[[:space:]]+', ' ', 'g')) = 'kuldeep tomar'`, [NAYA_SITE_ID, NAYA_SITE_NAME, NAYA_APPROVER_ID]);
     return rows[0]?.id;
   }
 
   async function mapStatus() {
-    const [{ rows }, reviewerId] = await Promise.all([
+    const [{ rows }, reviewerId, amount] = await Promise.all([
       db.query(`SELECT ${SHOP_NO} AS shop_no, p.status, p.approval_status, p.buyer_name, p.buyer_member_id, p.booking_cancelled_at,
           ${ACTIVE_BOOKING} AS has_active_booking,
           EXISTS (SELECT 1 FROM ${TABLE} r WHERE r.site_id = p.site_id AND r.shop_no = ${SHOP_NO} AND ${HOLD}) AS has_hold
         FROM plots p JOIN sites s ON s.id = p.site_id
-        WHERE ${CURRENT_SHOP} AND s.name = $2`, [NAYA_SITE_ID, SITE_NAME]),
+        WHERE ${CURRENT_SHOP} AND s.name = $2`, [NAYA_SITE_ID, NAYA_SITE_NAME]),
       gateway.enabled ? reviewer(db) : null,
+      getNayaWebsitePaymentAmount(db),
     ]);
     const byShop = new Map();
     for (const row of rows) {
@@ -128,8 +130,8 @@ export function createNayaShopBookingService({ db = pool, gateway = createNayaRa
     }
     return {
       shops: Array.from(byShop, ([id, status]) => ({ id, status })).sort((a, b) => a.id - b.id),
-      bookingEnabled: Boolean(reviewerId),
-      amount: NAYA_BOOKING_AMOUNT,
+      bookingEnabled: Boolean(reviewerId) && isWebsitePaymentAmount(amount),
+      amount: isWebsitePaymentAmount(amount) ? amount : null,
       currency: CURRENCY,
     };
   }
@@ -175,6 +177,11 @@ export function createNayaShopBookingService({ db = pool, gateway = createNayaRa
       const customerHold = await client.query(`SELECT 1 FROM ${TABLE} r WHERE r.site_id = $1 AND r.customer_phone = $2
         AND r.status IN ('CREATING','CHECKOUT') AND r.hold_expires_at > clock_timestamp() LIMIT 1`, [NAYA_SITE_ID, input.phone]);
       if (customerHold.rows.length) throw error(409, 'CHECKOUT_EXISTS', 'Finish your existing shop checkout before starting another one.');
+      const amount = await getNayaWebsitePaymentAmount(client);
+      if (!isWebsitePaymentAmount(amount)) throw error(503, 'BOOKING_DISABLED', 'Online booking is temporarily unavailable.');
+      if (input.quotedAmount !== undefined && input.quotedAmount !== amount) {
+        throw error(409, 'CHECKOUT_AMOUNT_CHANGED', 'The booking amount changed. Review the new amount before continuing.');
+      }
       const { rows } = await client.query(`INSERT INTO ${TABLE}
         (id, plot_id, site_id, shop_no, customer_name, customer_phone, customer_email, amount, currency, assigned_admin_id,
          status, hold_expires_at, order_retry_at, next_check_at)
@@ -182,7 +189,7 @@ export function createNayaShopBookingService({ db = pool, gateway = createNayaRa
           now() + interval '25 seconds',now() + interval '1 minute')
         ON CONFLICT (id) DO NOTHING RETURNING *, true AS hold_active`, [
         input.id, plot.id, NAYA_SITE_ID, input.shopNo, input.name, input.phone, input.email,
-        NAYA_BOOKING_AMOUNT, CURRENCY, reviewerId,
+        amount, CURRENCY, reviewerId,
       ]);
       if (!rows[0]) throw error(409, 'REQUEST_MISMATCH', 'This checkout reference is already in use.');
       return { row: rows[0], create: true };
@@ -221,12 +228,14 @@ export function createNayaShopBookingService({ db = pool, gateway = createNayaRa
     const input = orderInput(body);
     const reserved = await reserve(input);
     let { row, create } = reserved;
-    if (!create && row.status !== 'CREATING') return checkoutResponse(row);
+    if (!create && row.status !== 'CREATING') {
+      return row.status === 'CHECKOUT' && row.razorpay_order_id ? resumeRazorpayOrder(row) : checkoutResponse(row);
+    }
     if (!row.hold_active) throw expiredHold();
     if (!create) {
       // A provider timeout can occur after it saved the order. Its unique receipt is the recovery key.
       const existing = await recoverOrder(row);
-      if (existing) return checkoutResponse(existing);
+      if (existing) return resumeRazorpayOrder(existing);
       const claimed = await db.query(`UPDATE ${TABLE} SET order_retry_at = now() + interval '25 seconds'
         WHERE id = $1 AND status = 'CREATING' AND order_retry_at <= now() AND hold_expires_at > now() RETURNING id`, [row.id]);
       create = Boolean(claimed.rows.length);
@@ -237,7 +246,7 @@ export function createNayaShopBookingService({ db = pool, gateway = createNayaRa
       row = await attachOrder(row, order.id);
     } catch (err) {
       // Keep the same request recoverable, including on a duplicate-receipt response.
-      if (err.code === 'GATEWAY_AUTH_FAILED') {
+      if (['GATEWAY_AUTH_FAILED', 'GATEWAY_AMOUNT_LIMIT'].includes(err.code)) {
         await db.query(`UPDATE ${TABLE} SET status = 'CLOSED', updated_at = now()
           WHERE id = $1 AND status = 'CREATING' AND razorpay_order_id IS NULL`, [row.id]);
       }
@@ -313,7 +322,31 @@ export function createNayaShopBookingService({ db = pool, gateway = createNayaRa
       || payments.items?.find(payment => payment.status === 'refunded' && payment.captured === true);
     if (captured) return refreshPayment(row, captured.id);
     const state = publicState(await findRequest(row.id));
-    return { status: state === 'checkout' && payments.items?.some(payment => payment.status === 'authorized') ? 'processing' : state };
+    const pendingAuthorization = ['checkout', 'expired'].includes(state)
+      && payments.items?.some(payment => payment.status === 'authorized');
+    return { status: pendingAuthorization ? 'processing' : state };
+  }
+
+  async function resumeRazorpayOrder(row) {
+    const [result, order] = await Promise.all([
+      recoverOrderPayment(row),
+      gateway.getOrder(row.razorpay_order_id),
+    ]);
+    if (result.status !== 'checkout') return result;
+    if (order.id !== row.razorpay_order_id || order.receipt !== nayaOrderReceipt(row.id)
+      || order.amount !== row.amount || order.currency !== row.currency) {
+      throw error(409, 'PAYMENT_MISMATCH', 'The gateway order does not match this shop reservation.');
+    }
+    if (!['created', 'attempted'].includes(order.status) || order.amount_paid > 0) return { status: 'processing' };
+    if (!gateway.enabled) throw error(503, 'BOOKING_DISABLED', 'Online booking is temporarily unavailable.');
+    return checkoutResponse(await findRequest(row.id));
+  }
+
+  async function resumeCheckout(body) {
+    const row = await findRequest(requestId(body?.requestId));
+    if (!row || row.shop_no !== body.shopId) throw requestMissing();
+    if (row.status !== 'CHECKOUT' || !row.razorpay_order_id) return { status: publicState(row) };
+    return resumeRazorpayOrder(row);
   }
 
   async function paymentStatus(body) {
@@ -322,7 +355,11 @@ export function createNayaShopBookingService({ db = pool, gateway = createNayaRa
     if (row.status === 'CREATING' && !row.razorpay_order_id) {
       row = await recoverOrder(row) || row;
     }
-    if (row.razorpay_order_id && row.status === 'CHECKOUT') return recoverOrderPayment(row);
+    if (row.razorpay_order_id && row.status === 'CHECKOUT') {
+      const result = await recoverOrderPayment(row);
+      if (result.status === 'checkout') return { ...result, amount: row.amount };
+      return result;
+    }
     return { status: publicState(row) };
   }
 
@@ -422,7 +459,7 @@ export function createNayaShopBookingService({ db = pool, gateway = createNayaRa
     }
   }
 
-  return { mapStatus, newOrder, verifyCheckout, paymentStatus, enqueueWebhook, drainWebhooks,
+  return { mapStatus, newOrder, resumeCheckout, verifyCheckout, paymentStatus, enqueueWebhook, drainWebhooks,
     checkCapturedPaymentForApproval, reconcileUnconfirmedPayments, webhookEnabled: gateway.webhookEnabled };
 }
 

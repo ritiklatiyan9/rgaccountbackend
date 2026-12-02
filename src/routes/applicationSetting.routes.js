@@ -24,6 +24,8 @@ import { getWalletManagement, updateWalletManagement } from '../controllers/wall
 import { getExpenseManagement, updateExpenseManagement } from '../controllers/expenseManagement.controller.js';
 import { getCaWorkflow, updateCaWorkflow, getExcelUploadAccess, getExcelImportCatalog } from '../controllers/caWorkflow.controller.js';
 import receiptSignatureRouter from './receiptSignature.routes.js';
+import asyncHandler from '../utils/asyncHandler.js';
+import { readNayaWebsitePaymentSettings, saveNayaWebsitePaymentSettings } from '../services/nayaWebsitePaymentAmount.service.js';
 
 const router = express.Router();
 const bustRegistryCache = invalidateCacheOnSuccess(['registries|']);
@@ -47,6 +49,14 @@ router.get('/tds-workflow', authMiddleware, getTdsWorkflowSettings);
 router.put('/tds-workflow', authMiddleware, requireRole('admin'), updateTdsWorkflowSettings);
 router.get('/project-payments', authMiddleware, getProjectPaymentSettings);
 router.put('/project-payments', authMiddleware, requireRole('admin'), updateProjectPaymentSettings);
+router.get('/website-payment-amount', authMiddleware, requireRole('super_admin'), asyncHandler(async (req, res) => {
+  res.set('Cache-Control', 'private, no-store');
+  res.json(await readNayaWebsitePaymentSettings(req.user));
+}));
+router.put('/website-payment-amount', authMiddleware, requireRole('super_admin'), asyncHandler(async (req, res) => {
+  res.set('Cache-Control', 'private, no-store');
+  res.json(await saveNayaWebsitePaymentSettings(req.user, req.body?.amountPaise));
+}));
 // One endpoint for every control-panel switch (validated against FEATURE_KEYS).
 router.put('/features', authMiddleware, requireRole('admin'), bustRegistryCache, updateFeature);
 

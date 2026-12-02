@@ -59,6 +59,9 @@ export function createNayaRazorpay(env = process.env, fetchImpl = globalThis.fet
       if (response.status === 401 || response.status === 403 || /authentication failed|api key.*invalid/i.test(description)) {
         throw paymentError('Online payment is temporarily unavailable.', 503, 'GATEWAY_AUTH_FAILED');
       }
+      if (body && /amount exceeds.*maximum/i.test(description)) {
+        throw paymentError('The booking amount exceeds the merchant’s Razorpay limit. Contact Naya Baazar for help.', 422, 'GATEWAY_AMOUNT_LIMIT');
+      }
       const ambiguousOrder = body && /duplicate request|receipt.*(?:already|exist|unique)|operation is in progress/i.test(description);
       throw paymentError('The payment provider could not complete this request.', 502, 'GATEWAY_ERROR',
         Boolean(ambiguousOrder) || response.status >= 500 || [408, 409, 429].includes(response.status));

@@ -49,6 +49,7 @@ router.use((req, res, next) => {
 });
 router.get('/shops', publicHandler(() => nayaShopBooking.mapStatus()));
 router.post('/orders', limitPaymentRequests, json, publicHandler(req => nayaShopBooking.newOrder(req.body)));
+router.post('/checkout/resume', limitPaymentRequests, json, publicHandler(req => nayaShopBooking.resumeCheckout(req.body)));
 router.post('/payments/verify', limitPaymentRequests, json, publicHandler(req => nayaShopBooking.verifyCheckout(req.body)));
 router.post('/payments/status', limitPaymentRequests, json, publicHandler(req => nayaShopBooking.paymentStatus(req.body)));
 router.post('/webhook', raw, publicHandler(async req => {

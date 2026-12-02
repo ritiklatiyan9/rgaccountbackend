@@ -4,7 +4,8 @@ import { plotModel } from '../models/Plot.model.js';
 import { writeAuditLog } from './auditLog.service.js';
 import { normalizeMemberName, normalizeMemberPhone } from './memberPhoneReuse.service.js';
 import { lockMemberDirectory } from './memberSiteSharing.service.js';
-import { checkCapturedPaymentForApproval, NAYA_APPROVER_ID, NAYA_BOOKING_AMOUNT, NAYA_SITE_ID } from './nayaShopBooking.service.js';
+import { checkCapturedPaymentForApproval, NAYA_APPROVER_ID } from './nayaShopBooking.service.js';
+import { isWebsitePaymentAmount, NAYA_SITE_ID } from './nayaWebsitePaymentAmount.service.js';
 import { AVAILABLE_BOOKING_STATUSES } from './plotApproval.service.js';
 
 const REVIEWER = `u.id = r.assigned_admin_id AND u.id = ${NAYA_APPROVER_ID} AND u.is_active = true
@@ -92,8 +93,8 @@ export async function approveShopBooking({ requestId, actor, database = pool, ch
     }
     if (identity.status !== 'PENDING' || request.status !== 'PENDING' || !request.paid_at || !request.razorpay_order_id || !request.razorpay_payment_id
       || request.razorpay_order_id !== identity.razorpay_order_id || request.razorpay_payment_id !== identity.razorpay_payment_id
-      || Number(request.amount) !== NAYA_BOOKING_AMOUNT || request.currency !== 'INR') {
-      throw reviewError(409, 'SHOP_BOOKING_NOT_APPROVABLE', 'This request needs a verified ₹1,00,000 Razorpay payment before it can be approved.');
+      || request.amount !== identity.amount || !isWebsitePaymentAmount(request.amount) || request.currency !== 'INR') {
+      throw reviewError(409, 'SHOP_BOOKING_NOT_APPROVABLE', 'This request needs a verified Razorpay payment for the original checkout amount before it can be approved.');
     }
     if (!plot || plot.unit_type !== 'shop' || plot.booking_cancelled_at || plot.approval_status !== 'approved'
       || !/^\d{1,3}$/.test(plot.plot_no?.trim()) || Number(plot.plot_no) !== request.shop_no

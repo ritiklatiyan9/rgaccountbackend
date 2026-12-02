@@ -7,9 +7,11 @@ import { migrationSql as webhookSql, up as installWebhooks } from '../src/migrat
 import { nayaOrderReceipt } from '../src/services/nayaRazorpay.service.js';
 import { createNayaShopBookingService } from '../src/services/nayaShopBooking.service.js';
 import { approveShopBooking, listShopBookingReviews } from '../src/services/shopBookingReview.service.js';
+import { readNayaWebsitePaymentSettings, saveNayaWebsitePaymentSettings } from '../src/services/nayaWebsitePaymentAmount.service.js';
 
 const reviewer = { id: 7, organization_id: 5, role: 'admin' };
 const otherAdmin = { id: 8, organization_id: 5, role: 'admin' };
+const superAdmin = { id: 9, organization_id: 5, role: 'super_admin' };
 const checkout = (shopId, phone = '9876543210') => ({
   requestId: randomUUID(), shopId, name: 'Test Buyer', phone, email: 'buyer@example.test',
 });
@@ -21,6 +23,8 @@ async function fixture(t) {
     CREATE TABLE app_schema_migrations(version text PRIMARY KEY);
     CREATE TABLE sites(id integer PRIMARY KEY, organization_id integer, name text);
     CREATE TABLE users(id integer PRIMARY KEY, organization_id integer, name text, role text, is_active boolean);
+    CREATE TABLE application_settings(site_id integer, setting_key text, setting_value jsonb, updated_by integer,
+      updated_at timestamptz, PRIMARY KEY(site_id, setting_key));
     CREATE TABLE members(id serial PRIMARY KEY, site_id integer, full_name text, phone text, email text,
       member_type text, member_types text[], status text, created_by integer);
     CREATE TABLE plots(id integer PRIMARY KEY, site_id integer REFERENCES sites(id), unit_type text,
@@ -36,7 +40,7 @@ async function fixture(t) {
       request_method text, request_path text, status_code integer, outcome text, description text,
       old_values jsonb, new_values jsonb, metadata jsonb, ip_address text, user_agent text, request_id uuid);
     INSERT INTO sites VALUES(7,5,'Naya Baazar Unn Commercial'),(8,5,'Another Site');
-    INSERT INTO users VALUES(7,5,'Kuldeep Tomar','admin',true),(8,5,'Other Admin','admin',true);
+    INSERT INTO users VALUES(7,5,'Kuldeep Tomar','admin',true),(8,5,'Other Admin','admin',true),(9,5,'Super Admin','super_admin',true);
     INSERT INTO plots(id,site_id,unit_type,plot_no,plot_tag,status,approval_status) VALUES
       (1,7,'shop','001',NULL,'COMPANY','approved'),
       (2,7,'shop','1',NULL,'CANCELLED','approved'),
@@ -133,6 +137,56 @@ test('the public map reflects live Accounts inventory and holds prevent competin
   await assert.rejects(db.query("INSERT INTO bookings(plot_id,site_id,status) VALUES(1,7,'BOOKED')"), { constraint: 'naya_website_shop_held' });
   assert.equal(orders.size, 1);
   assert.deepEqual(notifications, []);
+});
+
+test('only the project Super Admin can set the amount, and paid orders approve at their original prices', async t => {
+  const { db, service, orders, paymentFor } = await fixture(t);
+  assert.equal((await readNayaWebsitePaymentSettings(superAdmin, db)).amountPaise, 10_000_000);
+  await assert.rejects(readNayaWebsitePaymentSettings(reviewer, db), { statusCode: 403 });
+  await assert.rejects(saveNayaWebsitePaymentSettings(reviewer, 100, db), { statusCode: 403 });
+  await assert.rejects(saveNayaWebsitePaymentSettings({ ...superAdmin, organization_id: 6 }, 100, db), { statusCode: 404 });
+  for (const invalid of [99, -1, '100', 150.5, 2_147_483_648]) {
+    await assert.rejects(saveNayaWebsitePaymentSettings(superAdmin, invalid, db), { statusCode: 400 });
+  }
+
+  const first = { ...checkout(1), quotedAmount: 10_000_000 };
+  const firstOrder = await service.newOrder(first);
+  const newAmount = 7_500_050;
+  assert.equal((await saveNayaWebsitePaymentSettings(superAdmin, newAmount, db)).amountPaise, newAmount);
+  assert.equal((await service.mapStatus()).amount, newAmount);
+  assert.equal((await db.query('SELECT updated_by FROM application_settings')).rows[0].updated_by, superAdmin.id);
+
+  const second = checkout(4, '9876543211');
+  await assert.rejects(service.newOrder({ ...second, quotedAmount: 10_000_000 }), { code: 'CHECKOUT_AMOUNT_CHANGED' });
+  assert.equal(orders.size, 1);
+  assert.equal((await service.newOrder({ ...first, quotedAmount: newAmount })).amount, firstOrder.amount);
+  const secondOrder = await service.newOrder({ ...second, quotedAmount: newAmount });
+  assert.equal(secondOrder.amount, newAmount);
+
+  for (const [input, order] of [[first, firstOrder], [second, secondOrder]]) {
+    assert.deepEqual(await service.verifyCheckout(paymentProof(input, paymentFor(order.orderId))), { status: 'pending' });
+    await approveShopBooking({ requestId: input.requestId, actor: reviewer, database: db, checkPayment: service.checkCapturedPaymentForApproval });
+  }
+  assert.deepEqual((await db.query('SELECT amount FROM plot_payments ORDER BY id')).rows.map(row => Number(row.amount)), [100_000, 75_000.5]);
+});
+
+test('refreshing checkout reuses the same order and holds off when Razorpay is processing payment', async t => {
+  const { db, service, orders, paymentFor } = await fixture(t);
+  const input = checkout(1);
+  const order = await service.newOrder(input);
+  assert.deepEqual(await service.paymentStatus(input), { status: 'checkout', amount: 10_000_000 });
+  assert.deepEqual(await service.resumeCheckout(input), order);
+  assert.equal(orders.size, 1);
+  await assert.rejects(service.resumeCheckout({ ...input, shopId: 2 }), { status: 404 });
+
+  const payment = paymentFor(order.orderId, { captured: false });
+  assert.deepEqual(await service.resumeCheckout(input), { status: 'processing' });
+  await db.query("UPDATE naya_website_shop_bookings SET hold_expires_at = now() - interval '1 minute' WHERE id = $1", [input.requestId]);
+  assert.deepEqual(await service.resumeCheckout(input), { status: 'processing' });
+  Object.assign(payment, { status: 'captured', captured: true });
+  Object.assign(orders.get(order.orderId), { status: 'paid', amount_paid: order.amount });
+  assert.deepEqual(await service.resumeCheckout(input), { status: 'pending' });
+  assert.equal(orders.size, 1);
 });
 
 test('a captured payment assigns one review to Kuldeep and approval books exactly one shop and receipt', async t => {
