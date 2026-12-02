@@ -182,15 +182,41 @@ test('refreshing checkout reuses the same order and holds off when Razorpay is p
 
   const payment = paymentFor(order.orderId, { captured: false });
   assert.deepEqual(await service.resumeCheckout(input), { status: 'processing' });
+  assert.deepEqual(await service.releaseCheckout(input), { status: 'processing' });
   assert.deepEqual((await service.mapStatus()).shops.find(shop => shop.id === 1),
     { id: 1, status: 'unavailable', checkoutHeld: true });
   await db.query("UPDATE naya_website_shop_bookings SET hold_expires_at = now() - interval '1 minute' WHERE id = $1", [input.requestId]);
   assert.deepEqual(await service.resumeCheckout(input), { status: 'processing' });
   Object.assign(payment, { status: 'captured', captured: true });
   Object.assign(orders.get(order.orderId), { status: 'paid', amount_paid: order.amount });
+  assert.deepEqual(await service.releaseCheckout(input), { status: 'pending' });
   assert.deepEqual(await service.resumeCheckout(input), { status: 'pending' });
   assert.deepEqual((await service.mapStatus()).shops.find(shop => shop.id === 1), { id: 1, status: 'pending' });
   assert.equal(orders.size, 1);
+});
+
+test('closing an unpaid Razorpay checkout frees the shop and preserves late payment reconciliation', async t => {
+  const { service, orders, paymentFor, bookingRow } = await fixture(t);
+  const first = checkout(1);
+  const order = await service.newOrder(first);
+  const payment = paymentFor(order.orderId, { captured: false });
+  Object.assign(payment, { status: 'failed' });
+  Object.assign(orders.get(order.orderId), { status: 'attempted', attempts: 1 });
+
+  await assert.rejects(service.releaseCheckout({ ...first, shopId: 2 }), { status: 404 });
+  assert.deepEqual(await service.releaseCheckout(first), { status: 'released' });
+  assert.deepEqual(await service.releaseCheckout(first), { status: 'released' });
+  assert.deepEqual((await service.mapStatus()).shops.find(shop => shop.id === 1), { id: 1, status: 'available' });
+  assert.equal((await bookingRow(first.requestId)).razorpay_order_id, order.orderId);
+  assert.deepEqual(await service.resumeCheckout(first), { status: 'expired' });
+
+  const secondOrder = await service.newOrder(checkout(1));
+  assert.notEqual(secondOrder.orderId, order.orderId);
+  Object.assign(payment, { status: 'captured', captured: true });
+  Object.assign(orders.get(order.orderId), { status: 'paid', amount_paid: order.amount });
+  assert.deepEqual(await service.verifyCheckout(paymentProof(first, payment)), { status: 'review_required' });
+  assert.deepEqual((await service.mapStatus()).shops.find(shop => shop.id === 1),
+    { id: 1, status: 'unavailable', checkoutHeld: true });
 });
 
 test('a captured payment assigns one review to Kuldeep and approval books exactly one shop and receipt', async t => {

@@ -68,10 +68,16 @@ function publicState(row) {
   return row.status === 'CREATING' ? 'processing' : 'checkout';
 }
 
+function assertGatewayOrder(row, order) {
+  if (order?.id !== row.razorpay_order_id || order.receipt !== nayaOrderReceipt(row.id)
+    || order.amount !== row.amount || order.currency !== row.currency) {
+    throw error(409, 'PAYMENT_MISMATCH', 'The gateway order does not match this shop reservation.');
+  }
+}
+
 function verifiedPayment(row, order, payment) {
-  if (order.id !== row.razorpay_order_id || order.receipt !== nayaOrderReceipt(row.id)
-    || order.amount !== row.amount || order.currency !== row.currency
-    || payment.order_id !== order.id || typeof payment.id !== 'string'
+  assertGatewayOrder(row, order);
+  if (payment.order_id !== order.id || typeof payment.id !== 'string'
     || payment.amount !== row.amount || payment.currency !== row.currency) {
     throw error(409, 'PAYMENT_MISMATCH', 'The gateway payment does not match this shop reservation.');
   }
@@ -328,8 +334,8 @@ export function createNayaShopBookingService({ db = pool, gateway = createNayaRa
     return refreshPayment(row, paymentId);
   }
 
-  async function recoverOrderPayment(row) {
-    const payments = await gateway.getOrderPayments(row.razorpay_order_id);
+  async function recoverOrderPayment(row, payments) {
+    payments ??= await gateway.getOrderPayments(row.razorpay_order_id);
     const captured = payments.items?.find(payment => payment.status === 'captured')
       || payments.items?.find(payment => payment.status === 'refunded' && payment.captured === true);
     if (captured) return refreshPayment(row, captured.id);
@@ -345,10 +351,7 @@ export function createNayaShopBookingService({ db = pool, gateway = createNayaRa
       gateway.getOrder(row.razorpay_order_id),
     ]);
     if (result.status !== 'checkout') return result;
-    if (order.id !== row.razorpay_order_id || order.receipt !== nayaOrderReceipt(row.id)
-      || order.amount !== row.amount || order.currency !== row.currency) {
-      throw error(409, 'PAYMENT_MISMATCH', 'The gateway order does not match this shop reservation.');
-    }
+    assertGatewayOrder(row, order);
     if (!['created', 'attempted'].includes(order.status) || order.amount_paid > 0) return { status: 'processing' };
     if (!gateway.enabled) throw error(503, 'BOOKING_DISABLED', 'Online booking is temporarily unavailable.');
     return checkoutResponse(await findRequest(row.id));
@@ -359,6 +362,42 @@ export function createNayaShopBookingService({ db = pool, gateway = createNayaRa
     if (!row || row.shop_no !== body.shopId) throw requestMissing();
     if (row.status !== 'CHECKOUT' || !row.razorpay_order_id) return { status: publicState(row) };
     return resumeRazorpayOrder(row);
+  }
+
+  async function releaseCheckout(body) {
+    const row = await findRequest(requestId(body?.requestId));
+    if (!row || row.shop_no !== body.shopId) throw requestMissing();
+    if (row.status !== 'CHECKOUT' || !row.razorpay_order_id) return { status: publicState(row) };
+
+    const [order, payments] = await Promise.all([
+      gateway.getOrder(row.razorpay_order_id), gateway.getOrderPayments(row.razorpay_order_id),
+    ]);
+    assertGatewayOrder(row, order);
+    if (!Array.isArray(payments.items)) {
+      throw error(502, 'PAYMENT_STATUS_UNAVAILABLE', 'Razorpay could not confirm the payment status.');
+    }
+    const recovered = await recoverOrderPayment(row, payments);
+    if (!['checkout', 'expired'].includes(recovered.status)) return recovered;
+    if (!['created', 'attempted'].includes(order.status) || order.amount_paid !== 0
+      || order.attempts > payments.items.length
+      || payments.items.some(payment => payment.order_id !== order.id || payment.status !== 'failed')) {
+      return { status: 'processing' };
+    }
+
+    return transaction(async client => {
+      // Take the inventory lock first, just as new holds and payment capture do.
+      await client.query('SELECT id FROM plots WHERE id = $1 FOR UPDATE', [row.plot_id]);
+      const current = await findRequest(row.id, client, true);
+      if (!current) throw requestMissing();
+      if (current.status !== 'CHECKOUT' || current.razorpay_order_id !== order.id
+        || current.paid_at || current.razorpay_payment_id) return { status: publicState(current) };
+      if (current.hold_active) {
+        // Retain the original order for webhooks and reconciliation of late payments.
+        await client.query(`UPDATE ${TABLE} SET hold_expires_at = clock_timestamp(), updated_at = now()
+          WHERE id = $1`, [row.id]);
+      }
+      return { status: 'released' };
+    });
   }
 
   async function paymentStatus(body) {
@@ -471,7 +510,7 @@ export function createNayaShopBookingService({ db = pool, gateway = createNayaRa
     }
   }
 
-  return { mapStatus, newOrder, resumeCheckout, verifyCheckout, paymentStatus, enqueueWebhook, drainWebhooks,
+  return { mapStatus, newOrder, resumeCheckout, releaseCheckout, verifyCheckout, paymentStatus, enqueueWebhook, drainWebhooks,
     checkCapturedPaymentForApproval, reconcileUnconfirmedPayments, webhookEnabled: gateway.webhookEnabled };
 }
 
