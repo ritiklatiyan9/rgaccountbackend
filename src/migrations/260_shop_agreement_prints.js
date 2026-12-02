@@ -38,7 +38,7 @@ export async function up(database = pool) {
     const missing = !(await client.query("SELECT to_regclass('shop_agreement_prints') AS t")).rows[0].t;
     if (missing) {
       await client.query(migrationSql);
-      await client.query('INSERT INTO app_schema_migrations(version) SELECT $1 WHERE NOT EXISTS (SELECT 1 FROM app_schema_migrations WHERE version = $1)', [VERSION]);
+      await client.query('INSERT INTO app_schema_migrations(version) VALUES ($1) ON CONFLICT (version) DO NOTHING', [VERSION]);
     }
     await client.query('COMMIT');
     return missing;

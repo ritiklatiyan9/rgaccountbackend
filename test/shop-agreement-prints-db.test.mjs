@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { PGlite } from '@electric-sql/pglite';
-import { migrationSql } from '../src/migrations/260_shop_agreement_prints.js';
+import { up, VERSION } from '../src/migrations/260_shop_agreement_prints.js';
 import { agreementPrintFileUrl, listAgreementPrints, recordAgreementPrint } from '../src/services/shopAgreementPrint.service.js';
 
 test('Agreement prints: each print saves its copy and takes the shop’s next number; access follows the shop’s site', async () => {
@@ -21,10 +21,14 @@ test('Agreement prints: each print saves its copy and takes the shop’s next nu
     await db.exec(`CREATE TABLE sites(id int PRIMARY KEY, organization_id int);
       CREATE TABLE plots(id int PRIMARY KEY, site_id int, plot_no text);
       CREATE TABLE user_sites(user_id int, site_id int);
+      CREATE TABLE app_schema_migrations(version varchar(160) PRIMARY KEY);
       INSERT INTO sites VALUES (7, 1), (8, 1), (20, 2);
       INSERT INTO plots VALUES (1250, 7, '1'), (1251, 7, '2'), (1300, 8, '9'), (2000, 20, '1');
-      INSERT INTO user_sites VALUES (5, 7), (7, 8);
-      ${migrationSql}`);
+      INSERT INTO user_sites VALUES (5, 7), (7, 8);`);
+    const migrationDb = { connect: async () => ({ query: db.query.bind(db), release() {} }) };
+    assert.equal(await up(migrationDb), true);
+    assert.equal(await up(migrationDb), false);
+    assert.deepEqual((await db.query('SELECT version FROM app_schema_migrations')).rows, [{ version: VERSION }]);
 
     const first = await print(ravi, '1250');
     assert.equal(first.version, 1);
