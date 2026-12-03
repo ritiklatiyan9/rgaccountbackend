@@ -2,6 +2,8 @@ import { PLOT_CO_APPLICANTS_JOIN, PLOT_CO_APPLICANTS_SELECT } from '../../servic
 import { attachModuleChequeDates } from '../../services/chequeDates.service.js';
 import { poolReturnReceiptSql } from '../../services/poolMoney.service.js';
 import { allocateInstallmentPayments } from '../../services/installmentAllocation.service.js';
+import { checkFreeToSaleStatus } from '../../services/plotCancellationEligibility.service.js';
+import { UNN_SHOP_SITE_ID } from '../../services/unnShopInstallmentTerms.js';
 import { hasRelations } from '../../utils/schemaProbe.js';
 /**
  * Plot Payments GraphQL Service
@@ -218,15 +220,7 @@ export async function getPlotAutocomplete(siteId, creatorId = null) {
  * This replaces the two parallel REST calls in the frontend.
  */
 export async function getPlotPageData(siteId, creatorId = null) {
-  // Run free-to-sale check in parallel with data fetching
-  const checkFreeToSaleQuery = `
-    SELECT p.id, p.status, p.grace_period_days, p.free_to_sale_days
-    FROM plots p
-    WHERE p.site_id = $1
-      AND p.installments_enabled = true
-      AND p.free_to_sale_days > 0
-      AND p.status NOT IN ('UNDER CANCELLATION', 'CANCELLED', 'RESALE', 'TRANSFERRED', 'COMPANY')
-  `;
+  if (Number(siteId) === UNN_SHOP_SITE_ID) await checkFreeToSaleStatus(siteId, { onlyNovemberBookings: true });
 
   const [plots, autocomplete] = await Promise.all([
     getPlotsWithTotals(siteId, creatorId, { includeInstallments: true }),

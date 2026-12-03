@@ -20,6 +20,7 @@ import { translateVendorIntegrityError } from '../services/vendorPaymentIntegrit
 import { documentationPermission, enrichTransactionDocumentation } from '../services/transactionDocumentation.service.js';
 import { signApprovalVoucherLinks } from '../services/approvalVoucherLinks.service.js';
 import { signExpenseDocumentUrl } from '../utils/expenseDocumentUrls.js';
+import { assertPartnerProfitSite, decidePartnerProfitPayments } from '../services/partnerPayments.service.js';
 
 /**
  * Unified approval controller for all financial modules.
@@ -42,6 +43,7 @@ const ALLOWED_TABLES = {
   vendor_inventory_payment: 'vendor_inventory_payments',
   plot_registry_payment: 'plot_registry_payments',
   land_deal_payment: 'land_deal_payments', // Land Profit receipts (sub-module of farmers)
+  partner_profit_payment: 'partner_profit_payments',
   misc_income_entry: 'misc_income_entries',
   daybook: 'day_book',
 };
@@ -229,7 +231,7 @@ const APPROVAL_PARTY_TARGETS = {
   firm_transaction: 'firm_transaction', plot_payment: 'plot_payment', expense: 'expense',
   plot_commission_payment: 'commission_payment', plot_registry_payment: 'registry_payment',
   vendor_payment: 'vendor_payment', vendor_inventory_payment: 'vendor_inventory_payment',
-  land_deal_payment: 'land_deal_payment', misc_income_entry: 'misc_income_entry',
+  land_deal_payment: 'land_deal_payment', partner_profit_payment: 'partner_profit_payment', misc_income_entry: 'misc_income_entry',
 };
 
 function approvalPartyReference(entry) {
@@ -289,6 +291,9 @@ export const getApprovalVoucher = asyncHandler(async (req, res) => {
   const id = Number(req.params.id), siteId = Number(req.query.site_id);
   if (!Object.hasOwn(ALLOWED_TABLES, source) || !Number.isSafeInteger(id) || id <= 0 || !Number.isSafeInteger(siteId) || siteId <= 0) {
     return res.status(400).json({ message: 'Invalid voucher reference.' });
+  }
+  if (source === 'partner_profit_payment' && !hasGlobalApprovalOverride(req.user)) {
+    return res.status(403).json({ message: 'Administrator access is required for partner profit payments.' });
   }
   const table = ALLOWED_TABLES[source];
   const join = source === 'farmer_payment' ? 'JOIN farmers parent ON parent.id=t.farmer_id'
@@ -532,6 +537,26 @@ const listApprovalEntries = async (req, res, { history = false } = {}) => {
       entry_label: `LAND SALE - ${row.buyer_name} - ₹${row.amount}`,
       module_label: 'Land Sale Receipt',
     }));
+  }
+
+  if ((!module || module === 'partner_profit_payment') && hasGlobalApprovalOverride(req.user) && await hasRelation('partner_profit_payments')) {
+    const { where, params } = buildWhere('ppp', 'ppp', [
+      "to_jsonb(ppp)->>'approval_requested_at' IS NOT NULL",
+      "to_jsonb(ppp)->>'entry_transfer_id' IS NULL",
+    ]);
+    const adminScope = params.push(req.user.role === 'super_admin');
+    const organization = params.push(Number(req.user.organization_id) || 1);
+    await collectEntries(`
+      SELECT ppp.*, ppp.amount AS debit, m.full_name AS entity_name, 'Profit partner'::text AS entity_type,
+             s.name AS site_name, COALESCE(u.name, u.email) AS created_by_name,
+             'partner_profit_payment' AS source, 'Partner Profit Payment' AS module_label
+        FROM partner_profit_payments ppp
+        JOIN sites s ON s.id = ppp.site_id
+        JOIN members m ON m.id = ppp.member_id
+        LEFT JOIN users u ON u.id = ppp.created_by
+       WHERE ${where} AND ($${adminScope}::boolean OR s.organization_id=$${organization})
+       ORDER BY ppp.date DESC, ppp.id DESC
+    `, params);
   }
 
   // 1c. Miscellaneous income (its own approval module key: misc_income_entry)
@@ -1090,6 +1115,14 @@ export const getPendingCounts = asyncHandler(async (req, res) => {
   const vipCount = a('vendor_inventory_payment') ? vip.rows[0].count : 0;
   const prpCount = a('plot_registry_payment') ? prp.rows[0].count : 0;
   const mieCount = a('misc_income_entry') ? mie.rows[0].count : 0;
+  const partnerProfitCount = !isSubAdmin && await hasRelation('partner_profit_payments')
+    ? (await pool.query(`SELECT COUNT(*)::int AS count
+        FROM partner_profit_payments ppp JOIN sites s ON s.id=ppp.site_id
+       WHERE ppp.status='pending' AND to_jsonb(ppp)->>'approval_requested_at' IS NOT NULL
+         AND to_jsonb(ppp)->>'entry_transfer_id' IS NULL ${site_id ? 'AND ppp.site_id=$1' : ''}
+         AND ($${params.length + 1}::boolean OR s.organization_id=$${params.length + 2})`,
+      [...params, req.user.role === 'super_admin', Number(req.user.organization_id) || 1])).rows[0].count
+    : 0;
   const transferCount = await hasRelation('transaction_transfer_approval_requests')
     ? (await pool.query(
       `SELECT COUNT(*)::int AS count FROM transaction_transfer_approval_requests tar
@@ -1111,8 +1144,9 @@ export const getPendingCounts = asyncHandler(async (req, res) => {
     vendor_inventory_payment: vipCount,
     plot_registry_payment: prpCount,
     misc_income_entry: mieCount,
+    partner_profit_payment: partnerProfitCount,
     transaction_transfer: transferCount,
-    total: psCount + fpCount + pcCount + cfCount + ftCount + ppCount + pipCount + exCount + vpCount + vipCount + prpCount + mieCount + transferCount,
+    total: psCount + fpCount + pcCount + cfCount + ftCount + ppCount + pipCount + exCount + vpCount + vipCount + prpCount + mieCount + partnerProfitCount + transferCount,
   };
 
   res.json({ ...counts, allowed_modules: allowedModules ? Array.from(allowedModules) : null });
@@ -1153,10 +1187,20 @@ export const decideVendorPayment = async (req,entryId,decision) => {
  * PUT /approvals/:id/approve
  * Approve a single entry. source query param specifies the module.
  */
+async function reviewPartnerProfitPayment(req, res, status) {
+  if (!/^\d+$/.test(req.params.id) || Number(req.params.id) < 1 || Number(req.params.id) > 2147483647) {
+    return res.status(400).json({ message: 'Invalid profit payment ID.' });
+  }
+  const [entry] = await decidePartnerProfitPayments([req.params.id], req.user, status);
+  if (!entry) return res.status(409).json({ message: 'This profit payment is no longer available for approval. Refresh the queue.' });
+  return res.json({ entry, message: `Partner profit payment ${status}.` });
+}
+
 export const approveEntry = asyncHandler(async (req, res) => {
   const { id } = req.params;
   const { source } = req.query;
   if(source==='vendor_payment')return res.json(await decideVendorPayment(req,id,'approve'));
+  if (source === 'partner_profit_payment') return reviewPartnerProfitPayment(req, res, 'approved');
 
   if (source === 'transaction_transfer') {
     const result = await decideTransferApproval({ id, reviewer: req.user, decision: 'approve' });
@@ -1280,6 +1324,7 @@ export const rejectEntry = asyncHandler(async (req, res) => {
   const { id } = req.params;
   const { source } = req.query;
   if(source==='vendor_payment')return res.json(await decideVendorPayment(req,id,'reject'));
+  if (source === 'partner_profit_payment') return reviewPartnerProfitPayment(req, res, 'rejected');
 
   if (source === 'transaction_transfer') {
     const result = await decideTransferApproval({ id, reviewer: req.user, decision: 'reject' });
@@ -1398,12 +1443,17 @@ export const attachVoucher = asyncHandler(async (req, res) => {
   if (!voucher_url || typeof voucher_url !== 'string') {
     return res.status(400).json({ message: 'voucher_url is required' });
   }
+  if (source === 'partner_profit_payment' && !hasGlobalApprovalOverride(req.user)) {
+    return res.status(403).json({ message: 'Administrator access is required for partner profit payments.' });
+  }
 
   const table = getTableName(source);
   const entryId = parseInt(id);
 
-  const check = await pool.query(`SELECT id, assigned_admin_id FROM ${table} WHERE id = $1`, [entryId]);
+  const siteColumn = source === 'partner_profit_payment' ? ', site_id' : '';
+  const check = await pool.query(`SELECT id, assigned_admin_id${siteColumn} FROM ${table} WHERE id = $1`, [entryId]);
   if (!check.rows[0]) return res.status(404).json({ message: 'Entry not found' });
+  if (source === 'partner_profit_payment') await assertPartnerProfitSite(req.user, check.rows[0].site_id);
 
   const assignedTo = check.rows[0].assigned_admin_id ? parseInt(check.rows[0].assigned_admin_id) : null;
   const isAssignedToCaller = assignedTo === parseInt(req.user.id);
@@ -1439,7 +1489,7 @@ export const bulkApprove = asyncHandler(async (req, res) => {
   // Group by source table
   const grouped = {};
   for (const item of items) {
-    if (!ALLOWED_TABLES[item.source] || item.source==='vendor_payment') continue;
+    if (!ALLOWED_TABLES[item.source] || item.source==='vendor_payment' || item.source === 'partner_profit_payment') continue;
     const table = getTableName(item.source);
     if (!grouped[table]) grouped[table] = [];
     grouped[table].push(parseInt(item.id));
@@ -1453,6 +1503,12 @@ export const bulkApprove = asyncHandler(async (req, res) => {
   }
   const affectedCommissions = new Set();
   const canOverrideAssignment = hasGlobalApprovalOverride(req.user);
+  const partnerProfitIds = items.filter(item => item.source === 'partner_profit_payment').map(item => item.id);
+  if (partnerProfitIds.length) {
+    const partnerPayments = canOverrideAssignment ? await decidePartnerProfitPayments(partnerProfitIds, req.user, 'approved') : [];
+    totalApproved += partnerPayments.length;
+    skippedEntries += partnerProfitIds.length - partnerPayments.length;
+  }
 
   for (const item of items.filter((entry) => entry.source === 'transaction_transfer')) {
     await decideTransferApproval({ id: item.id, reviewer: req.user, decision: 'approve' });
@@ -1584,7 +1640,7 @@ export const bulkReject = asyncHandler(async (req, res) => {
 
   const grouped = {};
   for (const item of items) {
-    if (!ALLOWED_TABLES[item.source] || item.source==='vendor_payment') continue;
+    if (!ALLOWED_TABLES[item.source] || item.source==='vendor_payment' || item.source === 'partner_profit_payment') continue;
     const table = getTableName(item.source);
     if (!grouped[table]) grouped[table] = [];
     grouped[table].push(parseInt(item.id));
@@ -1598,6 +1654,12 @@ export const bulkReject = asyncHandler(async (req, res) => {
   }
   const affectedCommissions = new Set();
   const canOverrideAssignment = hasGlobalApprovalOverride(req.user);
+  const partnerProfitIds = items.filter(item => item.source === 'partner_profit_payment').map(item => item.id);
+  if (partnerProfitIds.length) {
+    const partnerPayments = canOverrideAssignment ? await decidePartnerProfitPayments(partnerProfitIds, req.user, 'rejected') : [];
+    totalRejected += partnerPayments.length;
+    skippedAssignedToOthers += partnerProfitIds.length - partnerPayments.length;
+  }
 
   for (const item of items.filter((entry) => entry.source === 'transaction_transfer')) {
     await decideTransferApproval({ id: item.id, reviewer: req.user, decision: 'reject' });

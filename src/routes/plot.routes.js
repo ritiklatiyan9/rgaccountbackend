@@ -4,6 +4,7 @@ import express from 'express';
 import { createPoolMoneyRouter } from './poolMoney.routes.js';
 import { createAgreementSettingsRouter } from './agreementSettings.routes.js';
 import { createAgreementPrintsRouter } from './agreementPrints.routes.js';
+import { createShopSaleTransferRouter } from './shopSaleTransfer.routes.js';
 const router = express.Router();
 
 import {
@@ -32,6 +33,7 @@ import { cacheResponse, invalidateCacheOnSuccess } from '../middlewares/cache.mi
 router.use(createPoolMoneyRouter());
 router.use('/agreement-settings', createAgreementSettingsRouter());
 router.use('/agreement-prints', createAgreementPrintsRouter());
+router.use(createShopSaleTransferRouter());
 
 // All plot routes require auth
 router.use(authMiddleware);

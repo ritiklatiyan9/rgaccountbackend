@@ -9,6 +9,9 @@ import { GraphQLSchema, GraphQLObjectType } from 'graphql';
 import pool from '../src/config/db.js';
 import { schema as accountsSchema } from '../src/graphql/schema.js';
 import { createDashboardPermissionRouter } from '../src/routes/dashboardPermission.routes.js';
+import { createDashboardProfitRouter } from '../src/routes/dashboardProfit.routes.js';
+import { createApprovalRouter } from '../src/routes/approval.routes.js';
+import partnerPaymentRoutes from '../src/routes/partnerPayments.routes.js';
 import siteCashReceiptRoutes from '../src/routes/siteCashReceipt.routes.js';
 import { createSiteMoneyTransferRouter } from '../src/routes/siteMoneyTransfer.routes.js';
 import { sources } from '../src/controllers/cashflowTransfer.controller.js';
@@ -22,6 +25,10 @@ import { requireImprestReadAccess } from '../src/middlewares/imprestPermission.m
 import requireImprestSiteAccess from '../src/middlewares/imprestSiteAccess.middleware.js';
 import auditRequestMiddleware from '../src/middlewares/audit.middleware.js';
 import errorMiddleware from '../src/middlewares/error.middleware.js';
+import { transactionAttributionMiddleware } from '../src/middlewares/transactionAttribution.middleware.js';
+import { transactionDocumentationMiddleware } from '../src/middlewares/transactionDocumentation.middleware.js';
+import { transactionTimeMiddleware } from '../src/services/transactionTime.service.js';
+import { loyaltyVaultMiddleware } from '../src/services/loyaltyVaultContext.service.js';
 
 export function createDashboardPreviewApp({ authenticate, database = pool, audit = auditRequestMiddleware } = {}) {
   if (typeof authenticate !== 'function') throw new Error('Dashboard session authentication is required');
@@ -30,11 +37,15 @@ export function createDashboardPreviewApp({ authenticate, database = pool, audit
   app.use(cors({
     origin(origin, callback) { callback(!origin || ['http://localhost:5173', 'http://127.0.0.1:5173'].includes(origin)
       ? null : Object.assign(new Error('Only the local Accounts dashboard can use this service'), { statusCode: 403 }), true); },
-    methods: ['GET', 'POST', 'PUT', 'OPTIONS'], allowedHeaders: ['Authorization', 'Content-Type', 'X-Session-ID', 'X-App-Context'],
+    methods: ['GET', 'POST', 'PUT', 'DELETE', 'OPTIONS'],
+    allowedHeaders: ['Authorization', 'Content-Type', 'X-Session-ID', 'X-App-Context', 'X-Transaction-Time',
+      'X-Transaction-Documentation', 'X-Transaction-Workflow-ID', 'X-Cash-Deposit-Holder-Type', 'X-Cash-Deposit-Holder-ID'],
   }));
   app.use(express.json({ limit: '32kb' }));
   app.get('/health', (_req, res) => res.json({ service: 'dashboard-preview', version: 3 }));
   app.use(authenticate, (_req, res, next) => { res.set('Cache-Control', 'no-store'); next(); }, audit);
+  app.all(/^\/(?:sites\/\d+\/profit-payments|approvals)(?:\/|$)/, transactionAttributionMiddleware);
+  app.all(/^\/sites\/\d+\/profit-payments(?:\/|$)/, transactionDocumentationMiddleware, transactionTimeMiddleware, loyaltyVaultMiddleware);
   app.use('/cashflow/site-receipts', siteCashReceiptRoutes);
   app.use('/site-transfers', createSiteMoneyTransferRouter({ authenticate: (_req, _res, next) => next() }));
   app.get('/cashflow/transfer-sources', requireRole('admin', 'sub_admin'), sources);
@@ -43,6 +54,9 @@ export function createDashboardPreviewApp({ authenticate, database = pool, audit
   app.get('/imprest/site-balance', requireImprestReadAccess,
     requireImprestSiteAccess({ entity: 'site', source: 'query', key: 'site_id', required: true }), getSiteBalance);
   app.use('/dashboard-permissions', createDashboardPermissionRouter({ authenticate: (_req, _res, next) => next() }));
+  app.use('/dashboard', createDashboardProfitRouter({ authenticate: (_req, _res, next) => next() }));
+  app.use('/sites', partnerPaymentRoutes);
+  app.use('/approvals', createApprovalRouter({ authenticate: (_req, _res, next) => next() }));
   app.get('/daybook/recent', requireRole('admin', 'sub_admin'), requirePermission('daybook', 'read'), requireDashboardComponent('recent_transactions'), listRecentTransactions);
   const fields = accountsSchema.getQueryType().toConfig().fields;
   const schema = new GraphQLSchema({ query: new GraphQLObjectType({ name: 'Query', fields: Object.fromEntries(

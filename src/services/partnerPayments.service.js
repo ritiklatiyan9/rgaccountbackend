@@ -3,6 +3,31 @@ import pool from '../config/db.js';
 export const PAYMENT_MODES = ['CASH', 'BANK', 'UPI', 'NEFT', 'RTGS', 'IMPS', 'TRANSFER'];
 const invalid = (message) => { const error = new Error(message); error.statusCode = 400; throw error; };
 
+export async function assertPartnerProfitSite(user, siteId, db = pool) {
+  const { rows } = await db.query(
+    'SELECT 1 FROM sites WHERE id=$1 AND ($2::boolean OR organization_id=$3)',
+    [siteId, user.role === 'super_admin', Number(user.organization_id) || 1],
+  );
+  if (!rows.length) throw Object.assign(new Error('This site is unavailable to your account.'), { statusCode: 403 });
+}
+
+export async function decidePartnerProfitPayments(ids, reviewer, status, db = pool) {
+  if (!['admin', 'super_admin'].includes(reviewer.role)) {
+    throw Object.assign(new Error('Administrator approval is required for partner profit payments.'), { statusCode: 403 });
+  }
+  const validIds = [...new Set(ids.map(Number))].filter(id => Number.isInteger(id) && id > 0 && id <= 2147483647);
+  if (!validIds.length) return [];
+  const { rows } = await db.query(`
+    UPDATE partner_profit_payments p
+       SET status=$1, approved_by=$2, approved_at=NOW(), updated_at=NOW()
+      FROM sites s
+     WHERE p.id=ANY($3::int[]) AND p.site_id=s.id
+       AND ($4::boolean OR s.organization_id=$5)
+       AND p.status='pending' AND p.approval_requested_at IS NOT NULL AND p.entry_transfer_id IS NULL
+    RETURNING p.*`, [status, reviewer.id, validIds, reviewer.role === 'super_admin', Number(reviewer.organization_id) || 1]);
+  return rows;
+}
+
 export function validatePartnerPayment(body) {
   const memberId = Number(body.member_id);
   if (!Number.isSafeInteger(memberId) || memberId <= 0) invalid('Select a valid partner.');
@@ -43,9 +68,23 @@ export async function partnerPaidByMember(siteId, end, db = pool) {
   return rows;
 }
 
+const postedProfitPaymentAmount = 'le.debit + CASE WHEN le.debit > 0 THEN COALESCE(p.tds_amount, 0) ELSE 0 END';
+const postedProfitPaymentRows = `FROM ledger_entries le
+    JOIN partner_profit_payments p ON p.id=le.source_id AND p.site_id=le.site_id`;
+const postedProfitPaymentScope = `WHERE le.site_id = $1 AND le.entry_date < $2::date AND le.source_key = 'partner_profit_payments'`;
+
 export async function getPartnerProfitPaid(siteId, end, db = pool) {
-  const { rows } = await db.query(`SELECT COALESCE(SUM(le.debit + CASE WHEN le.debit>0 THEN COALESCE(p.tds_amount,0) ELSE 0 END), 0)::float AS paid FROM ledger_entries le
-    JOIN partner_profit_payments p ON p.id=le.source_id AND p.site_id=le.site_id
-    WHERE le.site_id = $1 AND le.entry_date < $2::date AND le.source_key = 'partner_profit_payments'`, [siteId, end]);
+  const { rows } = await db.query(`SELECT COALESCE(SUM(${postedProfitPaymentAmount}), 0)::float AS paid
+    ${postedProfitPaymentRows} ${postedProfitPaymentScope}`, [siteId, end]);
   return Number(rows[0].paid);
+}
+
+export async function getPostedPartnerProfitPayments(siteId, end, db = pool) {
+  const { rows } = await db.query(`SELECT le.id, p.id AS payment_id, le.entry_date::text AS date,
+      m.full_name, p.payment_mode, (${postedProfitPaymentAmount})::float AS paid
+    ${postedProfitPaymentRows}
+    JOIN members m ON m.id = p.member_id
+    ${postedProfitPaymentScope}
+    ORDER BY le.entry_date DESC, le.id DESC`, [siteId, end]);
+  return rows;
 }

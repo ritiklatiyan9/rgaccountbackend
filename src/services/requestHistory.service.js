@@ -7,7 +7,7 @@ const accepted = ['approved', 'accepted', 'received', 'returned'];
 const rejected = ['rejected', 'declined'];
 export const HISTORY_TABLES = Object.freeze({
   transaction_transfer: 'transaction_transfer_approval_requests', site_money_transfer: 'site_money_transfers', plot_status: 'plot_status_approvals',
-  farmer_payment: 'farmer_payments', land_deal_payment: 'land_deal_payments', misc_income_entry: 'misc_income_entries',
+  farmer_payment: 'farmer_payments', land_deal_payment: 'land_deal_payments', partner_profit_payment: 'partner_profit_payments', misc_income_entry: 'misc_income_entries',
   plot_commission: 'plot_commissions', plot_commission_payment: 'plot_commission_payments',
   cash_flow_entry: 'cash_flow_entries', firm_transaction: 'firm_transactions', plot_payment: 'plot_payments',
   plot_installment_payment: 'plot_installment_payments', expense: 'expenses', vendor_payment: 'vendor_payments',

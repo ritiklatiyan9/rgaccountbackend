@@ -1,3 +1,5 @@
+import { isUnnNovemberBooking, UNN_SHOP_GRACE_DAYS } from './unnShopInstallmentTerms.js';
+
 /** Project-scoped notice rules. These estimates never post money or rewrite a sale price. */
 export const OVERDUE_POLICY_KEY = 'installment_overdue_notice_policy_v1';
 export const PENDING_OVERDUE_TEMPLATE_KEY = 'installment_overdue_requested_template_v1';
@@ -31,7 +33,8 @@ export function overdueNotice(policy, installment, unitType, asOf = new Date()) 
   const today = indiaDate(asOf);
   const remaining = Number(installment.remaining);
   const days = Math.floor((Date.parse(today) - Date.parse(due)) / 86400000);
-  if (!policy || !Number.isFinite(remaining) || remaining <= 0.005 || !Number.isFinite(days) || days <= 0) return null;
+  const graceDays = isUnnNovemberBooking(installment) ? UNN_SHOP_GRACE_DAYS : 0;
+  if (!policy || !Number.isFinite(remaining) || remaining <= 0.005 || !Number.isFinite(days) || days <= graceDays) return null;
   if (policy.kind === 'shop_price_increase' && String(unitType).toLowerCase() !== 'shop') return null;
   const penalty = policy.kind === 'annual_interest'
     ? Math.round(remaining * policy.annual_rate / 100 * days / 365 * 100) / 100

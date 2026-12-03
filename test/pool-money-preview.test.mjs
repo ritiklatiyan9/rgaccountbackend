@@ -130,6 +130,35 @@ test('preview isolates routes, rejects foreign origins and requires session proo
   assert.equal(invalidKyc.headers['cache-control'], 'no-store');
 });
 
+test('transfer studio route checks session and plot-payments read access before listing a project', async t => {
+  t.mock.method(console, 'error', () => {});
+  const shop = { id: 5, plot_no: 'A-16', status: 'RESALE', transfer_id: null };
+  const calls = [];
+  const app = createPoolMoneyPreviewApp({
+    authenticate(req, res, next) {
+      const caller = req.header('Authorization');
+      if (!caller) return res.status(401).json({ message: 'Authentication required' });
+      req.user = { id: 15, organization_id: 3, role: 'sub_admin', permissionsByModule: new Map([
+        ['plot_payments', { can_read: caller === 'Bearer reader' }],
+      ]) };
+      next();
+    },
+    database: { async query(_sql, args) { calls.push(args); return { rows: [shop] }; } },
+    poolMoneyRouter: express.Router(),
+    audit: (_req, _res, next) => next(),
+  });
+  const path = '/plots/sale-transfers?site_id=7';
+  assert.equal((await request(app, { path })).status, 401);
+  assert.equal((await request(app, { path, headers: { Authorization: 'Bearer no-access' } })).status, 403);
+  assert.equal((await request(app, { path: '/plots/sale-transfers', headers: { Authorization: 'Bearer reader' } })).status, 400);
+  assert.deepEqual(calls, []);
+  const response = await request(app, { path, headers: { Authorization: 'Bearer reader' } });
+  assert.equal(response.status, 200);
+  assert.equal(response.headers['cache-control'], 'no-store');
+  assert.deepEqual(response.body, { shops: [shop] });
+  assert.deepEqual(calls, [[7, 3, false, 15]]);
+});
+
 test('profile save and property mutations retain org checks and reject unrelated changes', async () => {
   const calls = [];
   let actor = { id: 1, organization_id: 1, role: 'admin' };

@@ -4,6 +4,7 @@ import { PLOT_BUYER_MEMBER_JOIN } from "./plotMemberLinks.service.js";
 import { registryDeedScopeSql } from "../utils/registryDocuments.js";
 import { allocateInstallmentPayments } from "./installmentAllocation.service.js";
 import { indiaDate, loadOverduePolicy, normalizeOverduePolicy, overdueNotice, overdueDedupeKey, overdueTemplateBody, overdueTemplateBodyHi, OVERDUE_POLICY_KEY, PENDING_OVERDUE_TEMPLATE_KEY } from "./installmentOverduePolicy.service.js";
+import { isUnnNovemberBooking, unnNovemberBookingSql, UNN_SHOP_GRACE_DAYS } from "./unnShopInstallmentTerms.js";
 import { classifyAccountWhatsAppPayment } from "./accountWhatsAppWorkflow.policy.js";
 import { getReceiptDesign } from "./receiptDesign.service.js";
 import {
@@ -1501,7 +1502,11 @@ export async function loadAccountWhatsAppContext(
       WHERE pi.id=$1 AND p.site_id=$2 AND ${ACTIVE_INSTALLMENT_PLOT} AND ${PLOT_CLIENT_PREDICATE} ${assignedShop}`;
   }
   else if (event === "INSTALLMENT_OVERDUE")
-    query = `SELECT ${PLOT_COLUMNS},to_jsonb(p)->>'unit_type' AS unit_type,pi.id AS installment_id,p.id AS plot_id,pi.installment_name,pi.amount,pi.due_date FROM plot_installments pi JOIN plots p ON p.id=pi.plot_id AND p.installments_enabled JOIN sites s ON s.id=p.site_id ${PLOT_BUYER_MEMBER_JOIN} WHERE pi.id=$1 AND p.site_id=$2 AND ${ACTIVE_OVERDUE_PLOT} AND ${PLOT_CLIENT_PREDICATE}`;
+    query = `SELECT ${PLOT_COLUMNS},to_jsonb(p)->>'unit_type' AS unit_type,to_jsonb(p)->>'booking_date' AS booking_date,
+      pi.id AS installment_id,p.id AS plot_id,pi.installment_name,pi.amount,pi.due_date
+      FROM plot_installments pi JOIN plots p ON p.id=pi.plot_id AND p.installments_enabled
+      JOIN sites s ON s.id=p.site_id ${PLOT_BUYER_MEMBER_JOIN}
+      WHERE pi.id=$1 AND p.site_id=$2 AND ${ACTIVE_OVERDUE_PLOT} AND ${PLOT_CLIENT_PREDICATE}`;
   else if (event === "REGISTRY_COMPLETED")
     query = `SELECT ${PLOT_COLUMNS},pr.registry_date FROM plot_registries pr JOIN LATERAL (SELECT source.* FROM plots source WHERE source.site_id=pr.site_id AND (source.id=pr.plot_id OR (pr.plot_id IS NULL AND UPPER(source.plot_no)=UPPER(to_jsonb(pr)->>'plot_no') AND UPPER(COALESCE(to_jsonb(source)->>'plot_tag','')) <> 'OLD' AND (SELECT COUNT(*) FROM plots candidate WHERE candidate.site_id=pr.site_id AND UPPER(candidate.plot_no)=UPPER(to_jsonb(pr)->>'plot_no') AND UPPER(COALESCE(to_jsonb(candidate)->>'plot_tag','')) <> 'OLD')=1)) ORDER BY source.id DESC LIMIT 1) p ON TRUE JOIN sites s ON s.id=p.site_id ${PLOT_BUYER_MEMBER_JOIN} WHERE pr.id=$1 AND pr.site_id=$2 AND pr.registry_date IS NOT NULL AND EXISTS(SELECT 1 FROM registry_document_handovers h WHERE h.registry_id=pr.id) AND EXISTS(SELECT 1 FROM documents d WHERE ${registryDeedScopeSql("p.id")}) AND ${PLOT_CLIENT_PREDICATE}`;
   else return null;
@@ -1783,6 +1788,7 @@ export async function scheduleAccountWhatsAppOverdue({ db = pool, scanLimit = 50
   const limit = Math.max(1, Math.min(1000, Math.floor(Number(scanLimit) || 500)));
   let cursor = 0;
   let queued = 0;
+  const novemberBooking = unnNovemberBookingSql("p");
   while (true) {
     const { rows } = await db.query(
       `SELECT pi.id,p.id AS plot_id,p.site_id,pi.due_date::text,a.setting_value AS policy
@@ -1792,8 +1798,11 @@ export async function scheduleAccountWhatsAppOverdue({ db = pool, scanLimit = 50
        JOIN application_settings a ON a.site_id=p.site_id AND a.setting_key=$3
        WHERE ${ACTIVE_OVERDUE_PLOT} AND pi.id>$1
          AND s.enabled_at IS NOT NULL
-         AND ((schedule.site_id IS NULL AND pi.due_date=(now() AT TIME ZONE 'Asia/Kolkata')::date-1
-           AND pi.due_date >= (s.enabled_at AT TIME ZONE 'Asia/Kolkata')::date)
+         AND ((schedule.site_id IS NULL AND CASE WHEN ${novemberBooking}
+           THEN pi.due_date+${UNN_SHOP_GRACE_DAYS + 1}=(now() AT TIME ZONE 'Asia/Kolkata')::date
+             AND (now() AT TIME ZONE 'Asia/Kolkata')::date >= (s.enabled_at AT TIME ZONE 'Asia/Kolkata')::date
+           ELSE pi.due_date=(now() AT TIME ZONE 'Asia/Kolkata')::date-1
+             AND pi.due_date >= (s.enabled_at AT TIME ZONE 'Asia/Kolkata')::date END)
            OR (schedule.site_id IS NOT NULL AND s.template_name=schedule.setting_value->>'penalty_template'
              AND pi.due_date=(now() AT TIME ZONE 'Asia/Kolkata')::date-${INSTALLMENT_NOTICE_GRACE_DAYS + 1}
              AND (now() AT TIME ZONE 'Asia/Kolkata')::date >= (s.enabled_at AT TIME ZONE 'Asia/Kolkata')::date))
@@ -1964,8 +1973,9 @@ async function deliverLanguage(
     if (row.event === 'INSTALLMENT_OVERDUE') {
       const key = overdueDedupeKey(data.policy, data.installment_id, data.plot_id, data.due_date);
       const createdDay = indiaDate(new Date(row.created_at));
-      const firstNoticeDay = schedule ? INSTALLMENT_NOTICE_GRACE_DAYS + 1 : 1;
-      const eligibleSince = schedule ? createdDay : indiaDate(data.due_date);
+      const novemberBooking = isUnnNovemberBooking(data);
+      const firstNoticeDay = schedule ? INSTALLMENT_NOTICE_GRACE_DAYS + 1 : novemberBooking ? UNN_SHOP_GRACE_DAYS + 1 : 1;
+      const eligibleSince = schedule || novemberBooking ? createdDay : indiaDate(data.due_date);
       if (baseKey !== key || installmentDayOffset(data.due_date, createdDay) !== firstNoticeDay ||
           !settings.enabled_at || eligibleSince < indiaDate(new Date(settings.enabled_at)) ||
           (schedule && (createdDay !== indiaDate() || settings.template_name !== schedule.penalty_template

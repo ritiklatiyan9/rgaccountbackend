@@ -38,8 +38,13 @@ class PlotModel extends MasterModel {
         : await client.query('SELECT id FROM plots WHERE id=$1 FOR UPDATE', [id]);
       if (!rows[0]) { if (ownsTransaction) await client.query('COMMIT'); return null; }
       if (directBooking) await client.query("SELECT set_config('accounts.direct_plot_booking', $1, true)", [String(id)]);
+      const resaleActorId = Number(actorId);
+      const recordResaleActor = Number.isInteger(resaleActorId) && resaleActorId > 0
+        && resaleActorId <= 2147483647 && String(data.status || '').trim().toUpperCase() === 'RESALE';
+      if (recordResaleActor) await client.query("SELECT set_config('accounts.sale_transfer_actor', $1, true)", [`${id}:${resaleActorId}`]);
       const plot = await super.update(id, data, client, 'unit_details');
       if (directBooking) await client.query("SELECT set_config('accounts.direct_plot_booking', '', true)");
+      if (recordResaleActor) await client.query("SELECT set_config('accounts.sale_transfer_actor', '', true)");
       if (plot && String(data.status || '').trim().toUpperCase() === 'REGISTRY') await ensurePlotRegistryWorkspace(client, id, actorId ?? null);
       if (ownsTransaction) await client.query('COMMIT');
       return plot;

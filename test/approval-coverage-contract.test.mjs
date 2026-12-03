@@ -24,12 +24,13 @@ test('every approval-queue module a sub-admin can be granted is offered by the a
   const grantable = admin.slice(admin.indexOf('const APPROVAL_MODULES = ['), admin.indexOf('];', admin.indexOf('const APPROVAL_MODULES = [')));
   // Aliased keys resolve to another grant in isModuleAllowed(), so they need no row of their own.
   const aliased = new Set(['vendor_inventory_payment', 'plot_status', 'land_deal_payment']);
+  const administratorsOnly = new Set(['partner_profit_payment']);
   const queueModules = [...approval.slice(approval.indexOf('const ALLOWED_TABLES = {'), approval.indexOf('};', approval.indexOf('const ALLOWED_TABLES = {')))
     .matchAll(/^\s{2}(\w+):/gm)].map((m) => m[1]);
 
   assert.ok(queueModules.length >= 15, `expected the full queue module list, got ${queueModules.length}`);
   for (const key of queueModules) {
-    if (aliased.has(key)) continue;
+    if (aliased.has(key) || administratorsOnly.has(key)) continue;
     assert.ok(grantable.includes(`'${key}'`), `${key} reaches the approval queue but cannot be granted`);
   }
 });

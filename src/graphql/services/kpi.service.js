@@ -799,13 +799,13 @@ export async function getLandProfitByFarmer(siteId, end) {
  * of the time. `plot` and `land` split the same totals so each side can carry its own
  * partner percentages; they add up to expectedProfit / currentProfit.
  */
-export async function getProfitKpis(siteId, end, excludeOldPlots = false) {
+export async function getProfitKpis(siteId, end, excludeOldPlots = false, { includeSiteBalance = true } = {}) {
   const [plotIncoming, landProfitDetail, runningExpense, lands, siteBalanceDetail] = await Promise.all([
     getPlotIncoming(siteId, end, excludeOldPlots),
     getLandProfitDetail(siteId, end),
     getRunningExpense(siteId, end),
     getLandProfitByFarmer(siteId, end),
-    getSiteBalanceDetail(siteId, '1900-01-01', end),
+    includeSiteBalance ? getSiteBalanceDetail(siteId, '1900-01-01', end) : null,
   ]);
   const { expectedProfit, currentProfit } = profitFrom(plotIncoming, landProfitDetail, runningExpense);
   const farmerPaid = lands.reduce((sum, land) => sum + land.paid, 0);
@@ -813,7 +813,7 @@ export async function getProfitKpis(siteId, end, excludeOldPlots = false) {
   const landCurrent = lands.reduce((sum, land) => sum + land.currentProfit, 0);
   return {
     plotIncoming, landProfitDetail, lands, siteBalanceDetail,
-    siteBalance: siteBalanceDetail.siteBalance,
+    siteBalance: siteBalanceDetail?.siteBalance,
     runningExpense: roundMoney(runningExpense),
     expectedProfit: roundMoney(expectedProfit),
     currentProfit: roundMoney(currentProfit),

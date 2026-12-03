@@ -4,14 +4,14 @@
  * Manages which dashboard components each user (admin / sub-admin) can see.
  *
  * ALL_COMPONENTS — canonical list of dashboard component keys.
- * When a user has NO row for a component the default is allowed = true (open by default).
+ * Previously available components stay visible by default. Partner finance requires a grant.
  * Admin / super_admin always see everything regardless of this table.
  */
 
 import pool from '../config/db.js';
 import asyncHandler from '../utils/asyncHandler.js';
 
-import { ALL_COMPONENTS } from '../services/dashboardPermissions.service.js';
+import { ALL_COMPONENTS, dashboardPermissionMap } from '../services/dashboardPermissions.service.js';
 import { clearCacheByPrefixes } from '../config/cache.js';
 export { ALL_COMPONENTS } from '../services/dashboardPermissions.service.js';
 
@@ -41,12 +41,7 @@ export const getDashboardPermissions = asyncHandler(async (req, res) => {
     [userId]
   );
 
-  // Build a full map; components not in DB default to allowed = true
-  const map = {};
-  for (const comp of ALL_COMPONENTS) map[comp] = true;
-  for (const row of rows) map[row.component] = row.allowed;
-
-  res.json({ userId, permissions: map });
+  res.json({ userId, permissions: dashboardPermissionMap(target, rows) });
 });
 
 // GET /dashboard-permissions/me — used by the logged-in user themselves
@@ -60,11 +55,7 @@ export const getMyDashboardPermissions = asyncHandler(async (req, res) => {
     [userId]
   );
 
-  const map = {};
-  for (const comp of ALL_COMPONENTS) map[comp] = true;
-  for (const row of rows) map[row.component] = row.allowed;
-
-  res.json({ userId, permissions: map });
+  res.json({ userId, permissions: dashboardPermissionMap(req.user, rows) });
 });
 
 // PUT /dashboard-permissions/:userId
@@ -79,8 +70,8 @@ export const updateDashboardPermissions = asyncHandler(async (req, res) => {
     return res.status(400).json({ message: 'permissions object is required' });
   }
 
-  if (['admin', 'super_admin'].includes(target.role)) {
-    return res.status(400).json({ message: 'Admins inherit full dashboard access from their role' });
+  if (target.role !== 'sub_admin') {
+    return res.status(400).json({ message: 'Dashboard permissions can only be assigned to sub-admins' });
   }
   if (Object.values(permissions).some(value => typeof value !== 'boolean')) {
     return res.status(400).json({ message: 'Every component permission must be a boolean' });
@@ -125,11 +116,12 @@ export const updateDashboardPermissions = asyncHandler(async (req, res) => {
     `SELECT component, allowed FROM dashboard_component_permissions WHERE user_id = $1`,
     [userId]
   );
-  const map = {};
-  for (const comp of ALL_COMPONENTS) map[comp] = true;
-  for (const row of rows) map[row.component] = row.allowed;
-
-  res.json({ userId, permissions: map, message: 'Dashboard permissions updated' });
+  res.json({
+    userId,
+    permissions: dashboardPermissionMap(target, rows),
+    restricted_count: rows.filter(row => row.allowed === false).length,
+    message: 'Dashboard permissions updated',
+  });
 });
 
 // GET /dashboard-permissions/users — list all users (admin + sub-admin) with their component counts

@@ -9,6 +9,11 @@ export async function up(db = pool) {
   try {
     await client.query('BEGIN');
     await client.query("SELECT pg_advisory_xact_lock(hashtext('159_partner_profit_payments'))");
+    const { rows: [migration] } = await client.query("SELECT version FROM app_schema_migrations WHERE version='159_partner_profit_payments'");
+    if (migration) {
+      await client.query('COMMIT');
+      return;
+    }
     await client.query(`CREATE TABLE IF NOT EXISTS partner_profit_payments (
       id SERIAL PRIMARY KEY,
       site_id INTEGER NOT NULL REFERENCES sites(id) ON DELETE RESTRICT,

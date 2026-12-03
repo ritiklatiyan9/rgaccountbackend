@@ -3,6 +3,7 @@ import { installmentModel, installmentPaymentModel } from '../models/Installment
 import { plotModel } from '../models/Plot.model.js';
 import pool from '../config/db.js';
 import { indiaDate, loadOverduePolicy } from '../services/installmentOverduePolicy.service.js';
+import { isUnnNovemberBooking, unnShopInstallmentDeadlines, UNN_SHOP_GRACE_DAYS } from '../services/unnShopInstallmentTerms.js';
 import { resolveEntryVisibility } from '../services/entryVisibility.service.js';
 import {
   allocateInstallmentPayments,
@@ -540,7 +541,8 @@ export const listInstallments = asyncHandler(async (req, res) => {
   applyProjectInterestPolicy(plot, await loadOverduePolicy(plot.site_id, pool));
 
   const installments = await installmentModel.findByPlotId(parseInt(id), pool);
-  const today = new Date(indiaDate());
+  const todayIso = indiaDate();
+  const today = new Date(todayIso);
 
   // Canonical plot receipts waterfall in schedule order. Any older directly
   // linked installment receipts keep their assignment and are applied first.
@@ -569,7 +571,8 @@ export const listInstallments = asyncHandler(async (req, res) => {
     asOf: today,
   });
 
-  const graceDays = parseInt(plot.grace_period_days) || 15;
+  const novemberBooking = isUnnNovemberBooking(plot);
+  const graceDays = novemberBooking ? UNN_SHOP_GRACE_DAYS : parseInt(plot.grace_period_days) || 15;
   const freeSaleDays = parseInt(plot.free_to_sale_days) || 0;
 
   const enriched = allocation.installments.map(inst => {
@@ -581,11 +584,13 @@ export const listInstallments = asyncHandler(async (req, res) => {
 
     const dueDt = new Date(inst.due_date);
     const daysOverdue = dueDt < today ? Math.floor((today - dueDt) / (1000 * 60 * 60 * 24)) : 0;
-    const underCancellation = remaining > 0 && daysOverdue > graceDays;
+    const deadlines = novemberBooking ? unnShopInstallmentDeadlines(inst.due_date) : null;
 
     // Free-to-sale: after grace_period + free_to_sale_days, plot eligible for cancellation
     const ftsThreshold = graceDays + freeSaleDays;
-    const freeToSaleEligible = freeSaleDays > 0 && remaining > 0 && daysOverdue > ftsThreshold;
+    const freeToSaleEligible = remaining > 0 && (deadlines
+      ? todayIso >= deadlines.cancellationEligible : freeSaleDays > 0 && daysOverdue > ftsThreshold);
+    const underCancellation = deadlines ? freeToSaleEligible : remaining > 0 && daysOverdue > graceDays;
 
     return {
       ...inst,
@@ -595,18 +600,26 @@ export const listInstallments = asyncHandler(async (req, res) => {
       grace_period_days: graceDays,
       under_cancellation: underCancellation,
       free_to_sale_eligible: freeToSaleEligible,
+      ...(deadlines && {
+        grace_end_date: deadlines.graceEnds,
+        penalty_start_date: deadlines.penaltyStarts,
+        cancellation_eligible_date: deadlines.cancellationEligible,
+      }),
     };
   });
 
   // Auto move plot into UNDER CANCELLATION after grace window if not manually cancelled.
   // If free_to_sale_days is set, use grace + free_to_sale threshold; otherwise just grace period.
-  const shouldUnderCancellation = freeSaleDays > 0
+  const shouldUnderCancellation = novemberBooking || freeSaleDays > 0
     ? enriched.some((i) => i.free_to_sale_eligible)
     : enriched.some((i) => i.under_cancellation);
   const currentStatus = String(plot.status || '').toUpperCase();
   const protectedStatuses = ['CANCELLED', 'RESALE', 'TRANSFERRED'];
 
-  if (!protectedStatuses.includes(currentStatus)) {
+  const canUpdateCancellation = novemberBooking
+    ? ['BOOKED', 'UNDER CANCELLATION'].includes(currentStatus) && plot.approval_status === 'approved' && visibility.creatorId == null
+    : !protectedStatuses.includes(currentStatus);
+  if (canUpdateCancellation) {
     if (shouldUnderCancellation && currentStatus !== 'UNDER CANCELLATION') {
       await plotModel.update(parseInt(id), { status: 'UNDER CANCELLATION' }, pool);
       plot.status = 'UNDER CANCELLATION';

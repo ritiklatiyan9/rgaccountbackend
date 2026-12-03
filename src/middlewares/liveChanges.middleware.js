@@ -2,7 +2,7 @@ import { clearCacheByPrefixes } from '../config/cache.js';
 import { emitToOrganization } from '../config/socket.js';
 
 // Writes under these paths can change what someone's notification screens show.
-const AFFECTS_QUEUES = /^\/(approvals|edit-requests|imprest|expenses|farmers|plots|plot-commission|cashflow|firms|daybook|vendors|registries|misc-income|land-deals|transaction-transfers|transaction-documentation|site-transfers|seek-permissions|complaints|wallet|member-kyc)(\/|$)/;
+const AFFECTS_QUEUES = /^\/(approvals|edit-requests|imprest|expenses|farmers|plots|plot-commission|cashflow|firms|daybook|vendors|registries|misc-income|land-deals|transaction-transfers|transaction-documentation|site-transfers|seek-permissions|complaints|wallet|member-kyc|sites\/\d+\/profit-payments)(\/|$)/;
 const READ_LIKE = /\/(seen|read|search|preview)(\/|$)/;
 const CACHES = ['approvals|', 'edit-requests|', 'imprest|', 'documentation-gaps|'];
 

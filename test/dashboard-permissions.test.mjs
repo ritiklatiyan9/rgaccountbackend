@@ -8,6 +8,7 @@ import { cacheSet, clearCacheByPrefixes } from '../src/config/cache.js';
 import { ALL_COMPONENTS, dashboardComponentAllowed, loadDashboardPermissions } from '../src/services/dashboardPermissions.service.js';
 import { updateDashboardPermissions, getDashboardPermissions, listUsersWithDashboardPermissions } from '../src/controllers/dashboardPermission.controller.js';
 import { requireDashboardComponent } from '../src/middlewares/dashboardComponent.middleware.js';
+import { createDashboardProfitRouter } from '../src/routes/dashboardProfit.routes.js';
 
 const admin = { id: 1, role: 'admin', organization_id: 1 };
 const staff = { id: 2, role: 'sub_admin', organization_id: 1 };
@@ -49,6 +50,78 @@ test('new card permissions save as booleans and round-trip for only the selected
   assert.equal((await db.query('SELECT DISTINCT user_id FROM dashboard_component_permissions')).rows.length, 1);
   const team = await request(listUsersWithDashboardPermissions);
   assert.deepEqual(team.payload.users.map(row => row.id).sort(), [1, 2]);
+});
+
+test('partner dashboard reads require a saved grant, dashboard access and an assigned site', async t => {
+  const { db, reads } = await fixture(t);
+  await db.exec(`
+    CREATE TABLE sites(id int, organization_id int, include_in_overall boolean);
+    INSERT INTO sites VALUES (5,1,true),(6,1,true),(7,2,true),(8,1,false);
+    CREATE TABLE user_sites(user_id int,site_id int);
+    INSERT INTO user_sites VALUES (2,5),(2,7),(2,8);
+    CREATE TABLE members(id int, full_name text, member_type text, phone text, photo text);
+    INSERT INTO members VALUES (11,'Partner A','CLIENT','private-phone','private-photo');
+    CREATE TABLE site_partner_shares(id int, site_id int, member_id int, share_pct numeric, notes text);
+    INSERT INTO site_partner_shares VALUES (1,5,11,40,'private-notes');
+    CREATE TABLE partner_profit_payments(id int, site_id int, member_id int, payment_mode text, tds_amount numeric);
+    INSERT INTO partner_profit_payments VALUES (99,5,11,'BANK',100);
+    CREATE TABLE ledger_entries(id int, source_key text, source_id int, site_id int, entry_date date, debit numeric);
+    INSERT INTO ledger_entries VALUES (10,'partner_profit_payments',99,5,'2026-12-03',900);
+  `);
+  const router = createDashboardProfitRouter({ authenticate(req, res, next) {
+    return req.user ? next() : res.status(401).json({ message: 'Authentication required' });
+  } });
+  const send = (path, id = 5, { moduleRead = true, user = staff } = {}) => new Promise((resolve, reject) => {
+    const route = router.stack.find(layer => layer.route?.path === `/sites/:id/${path}`).route;
+    const handlers = [
+      ...router.stack.filter(layer => !layer.route).map(layer => layer.handle),
+      ...route.stack.map(layer => layer.handle),
+    ];
+    const req = {
+      user: user && { ...user, permissionsByModule: new Map([['dashboard', { can_read: moduleRead }]]) },
+      params: { id: String(id) }, query: { end: '2026-12-04' },
+    };
+    const res = { code: 200, headers: {}, set(name, value) { this.headers[name] = value; },
+      status(code) { this.code = code; return this; },
+      json(body) { resolve({ code: this.code, headers: this.headers, body }); } };
+    let i = 0;
+    const next = error => error ? reject(error) : handlers[i++](req, res, next);
+    next();
+  });
+
+  assert.equal((await request(getDashboardPermissions)).payload.permissions.profit_shares, false);
+  assert.equal((await request(getDashboardPermissions)).payload.permissions.kpi_partnerProfitPaid, false);
+  assert.equal((await send('profit-shares', 5, { user: null })).code, 401);
+  assert.equal((await send('profit-shares')).code, 403);
+  assert.equal((await send('profit-payments/summary')).code, 403);
+  assert.ok(!reads.some(sql => sql.includes('site_partner_shares') || sql.includes('ledger_entries')));
+
+  const saved = await request(updateDashboardPermissions, { permissions: {
+    profit_shares: true, kpi_totalIncoming: false, kpi_profit: false, quick_entry: false,
+  } });
+  assert.equal(saved.payload.permissions.profit_shares, true);
+  assert.equal(saved.payload.permissions.kpi_partnerProfitPaid, false);
+  assert.equal(saved.payload.permissions.quick_entry, false);
+  assert.equal((await send('profit-payments')).code, 403, 'shares access does not grant payment history');
+  assert.equal((await send('profit-shares', 5, { moduleRead: false })).code, 403);
+  for (const id of [6, 7, 8]) assert.equal((await send('profit-shares', id)).code, 403);
+
+  const shares = await send('profit-shares');
+  assert.equal(shares.headers['Cache-Control'], 'no-store');
+  assert.deepEqual(shares.body, { siteId: 5, shares: [{ member_id: 11, full_name: 'Partner A', share_pct: 40 }], showExpected: false, showCurrent: false });
+
+  await request(updateDashboardPermissions, { permissions: { kpi_partnerProfitPaid: true } });
+  assert.deepEqual((await send('profit-payments/summary')).body, { paid: 1000 });
+  assert.deepEqual((await send('profit-payments')).body, {
+    entries: [{ id: 10, payment_id: 99, date: '2026-12-03', full_name: 'Partner A', payment_mode: 'BANK', paid: 1000 }],
+  });
+  await request(updateDashboardPermissions, { permissions: { financial_overview: false } });
+  assert.equal((await send('profit-payments/summary')).code, 403);
+  assert.equal((await send('profit-shares')).code, 403);
+  await request(updateDashboardPermissions, { permissions: { financial_overview: true, profit_shares: false } });
+  assert.equal((await send('profit-shares')).code, 403);
+  assert.equal((await send('profit-payments')).code, 200);
+  assert.ok(router.stack.filter(layer => layer.route).every(layer => Object.keys(layer.route.methods).join() === 'get'));
 });
 
 test('malformed permissions, protected admin accounts and other organizations cannot be changed', async t => {

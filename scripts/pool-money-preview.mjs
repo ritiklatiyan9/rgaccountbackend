@@ -23,6 +23,7 @@ import requireRegistrySiteAccess from '../src/middlewares/registrySiteAccess.mid
 import { getRegistryNoc, saveRegistryNoc, approveRegistryNoc } from '../src/controllers/registry.controller.js';
 import requirePlotSiteAccess from '../src/middlewares/plotSiteAccess.middleware.js';
 import { createAgreementSettingsRouter } from '../src/routes/agreementSettings.routes.js';
+import { createShopSaleTransferRouter } from '../src/routes/shopSaleTransfer.routes.js';
 import { invalidateCacheOnSuccess } from '../src/middlewares/cache.middleware.js';
 import { listPendingCheques, manuallyUpdateChequeStatus } from '../src/controllers/bankReconciliation.controller.js';
 import { updateChequeStatus } from '../src/controllers/approval.controller.js';
@@ -58,7 +59,7 @@ export function createPoolMoneyPreviewApp({ authenticate, poolMoneyRouter, datab
     allowedHeaders: ['Authorization', 'Content-Type', 'X-Session-ID', 'X-App-Context', 'X-Transaction-Date', 'X-Transaction-Time'],
   }));
   app.use(express.json({ limit: '128kb' }));
-  app.get('/health', (_req, res) => res.set('Cache-Control', 'no-store').json({ service: 'pool-money-preview', version: 1, commission_allocations: Boolean(commissionRouter), booking_allocations: true, booking_history: true, plot_co_applicants: Boolean(memberRouter && plotGraphql), registry_noc: registryNoc, receipt_signatures: receiptSettings, agreement_settings: true, pool_money_allocations: true }));
+  app.get('/health', (_req, res) => res.set('Cache-Control', 'no-store').json({ service: 'pool-money-preview', version: 1, commission_allocations: Boolean(commissionRouter), booking_allocations: true, booking_history: true, plot_co_applicants: Boolean(memberRouter && plotGraphql), registry_noc: registryNoc, receipt_signatures: receiptSettings, agreement_settings: true, pool_money_allocations: true, shop_sale_transfers: true }));
   app.use(['/plots/pool-money', '/sites'], authenticate, (_req, res, next) => { res.set('Cache-Control', 'no-store'); next(); });
   app.use(audit);
   if (receiptSettings) {
@@ -70,6 +71,7 @@ export function createPoolMoneyPreviewApp({ authenticate, poolMoneyRouter, datab
   }
   app.use('/plots', poolMoneyRouter);
   app.use('/plots/agreement-settings', createAgreementSettingsRouter({ authenticate, database }));
+  app.use('/plots', createShopSaleTransferRouter({ authenticate, database }));
   if (commissionRouter) app.use('/plot-commission', authenticate, (_req, res, next) => { res.set('Cache-Control', 'no-store'); next(); }, commissionRouter);
 
   if (memberRouter) app.use('/members', authenticate, (_req, res, next) => { res.set('Cache-Control', 'no-store'); next(); }, memberRouter);
@@ -158,7 +160,8 @@ export function createPoolMoneyPreviewApp({ authenticate, poolMoneyRouter, datab
     requirePlotSiteAccess({ entity: 'plot', source: 'query', key: 'plot_id' }), listPayments);
   app.delete('/plots/payments/:id', authenticate, requireRole('admin', 'sub_admin'), requirePermission('plot_payments', 'delete'),
     requirePlotSiteAccess({ entity: 'payment', source: 'params', key: 'id' }), bustPlotCache, deletePayment);
-  app.get('/plots/:id/installments', ...agreementRead, agreementPlot, listInstallments);
+  app.get('/plots/:id/installments', authenticate, requireRole('admin', 'sub_admin'), requirePermission('plot_payments', 'read'),
+    (_req, res, next) => { res.set('Cache-Control', 'no-store'); next(); }, agreementPlot, listInstallments);
   app.post('/plots/:id/installments', authenticate, requireRole('admin', 'sub_admin'), requirePermission('plot_payments', 'write'),
     shopOrganization, agreementPlot, bustPlotCache, createInstallments);
   app.put('/plots/:id/installments', authenticate, requireRole('admin', 'sub_admin'), requirePermission('plot_payments', 'update'),

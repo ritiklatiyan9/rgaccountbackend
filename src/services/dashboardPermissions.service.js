@@ -4,15 +4,26 @@ export const ALL_COMPONENTS = [
   'financial_overview', 'revenue_charts', 'peak_revenue', 'peak_expenses', 'revenue_comparison', 'profit_trend', 'tds_summary',
   'kpi_totalIncoming', 'kpi_plotPayments', 'kpi_miscIncome', 'kpi_landProfit', 'kpi_registryPayments',
   'kpi_personalLedger', 'kpi_totalExpense', 'kpi_profit', 'kpi_siteBalance', 'cashflow_forecast', 'expense_radar',
+  'kpi_partnerProfitPaid', 'profit_shares', 'quick_entry',
   'recent_transactions', 'module_breakdown', 'site_cashflow', 'approvals', 'member_search', 'activity_card',
   'compliance_calendar', 'compliance_watch', 'verify_panel', 'complaints_summary',
 ];
 
 const analyticsKeys = new Set(['peak_revenue', 'peak_expenses', 'revenue_comparison', 'profit_trend']);
+const optInComponents = new Set(['kpi_partnerProfitPaid', 'profit_shares']);
+const dashboardComponentEnabled = (key, permissions) =>
+  optInComponents.has(key) ? permissions?.[key] === true : permissions?.[key] !== false;
+
+export function dashboardPermissionMap(user, rows) {
+  const saved = Object.fromEntries(rows.map(({ component, allowed }) => [component, allowed]));
+  const isAdmin = ['admin', 'super_admin'].includes(user.role);
+  return Object.fromEntries(ALL_COMPONENTS.map(key => [key, isAdmin || dashboardComponentEnabled(key, saved)]));
+}
+
 export function dashboardComponentAllowed(user, permissions, key) {
   if (['admin', 'super_admin'].includes(user?.role)) return true;
-  if (!user || permissions?.[key] === false) return false;
-  if ((key.startsWith('kpi_') || ['tds_summary', 'module_breakdown'].includes(key)) && permissions?.financial_overview === false) return false;
+  if (!user || !dashboardComponentEnabled(key, permissions)) return false;
+  if ((key.startsWith('kpi_') || ['tds_summary', 'module_breakdown', 'profit_shares'].includes(key)) && permissions?.financial_overview === false) return false;
   if (analyticsKeys.has(key) && permissions?.revenue_charts === false) return false;
   // A comparison or a profit value would reveal the other series by subtraction.
   if (['revenue_comparison', 'profit_trend'].includes(key)

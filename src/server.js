@@ -33,6 +33,8 @@ import { up as migrateSiteTransferLedgers } from './migrations/257_site_transfer
 import { up as migrateShopAgreementPrints } from './migrations/260_shop_agreement_prints.js';
 import { up as migrateNayaShopBookings } from './migrations/261_naya_website_shop_bookings.js';
 import { up as migrateNayaShopWebhooks } from './migrations/262_naya_website_shop_webhooks.js';
+import { up as migratePartnerProfitPaymentApprovals } from './migrations/263_partner_profit_payment_approvals.js';
+import { up as migrateShopSaleTransfers } from './migrations/264_shop_sale_transfers.js';
 import { startNayaShopReconciliation } from './services/nayaShopBooking.service.js';
 import 'dotenv/config';
 import http from 'http';
@@ -135,6 +137,8 @@ connectDB().then(async () => {
   await migrateShopAgreementPrints(pool);
   await migrateNayaShopBookings(pool);
   await migrateNayaShopWebhooks(pool);
+  await migratePartnerProfitPaymentApprovals(pool);
+  await migrateShopSaleTransfers(pool);
   const constructionStartup = await ensureConstructionStartup(pool);
   console.log(constructionStartup.current
     ? '[startup] Construction schema current; installed migrations skipped'

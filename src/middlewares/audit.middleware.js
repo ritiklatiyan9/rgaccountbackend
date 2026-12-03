@@ -111,6 +111,9 @@ export default function auditRequestMiddleware(req, res, next) {
   // Native backup actions persist their own transactional audit events. In particular,
   // never copy short-lived signed download capabilities into generic HTTP audit logs.
   if (segments[0] === 'backups' && segments[1] === 'jobs') return next();
+  // Sale transfers audit their changes with the case. Keep party contact details
+  // and private consideration in the scoped transfer record.
+  if (segments[0] === 'plots' && segments[2] === 'sale-transfers') return next();
   if (segments[0] === 'spreadsheets' && ['changes', 'export'].includes(segments[2])) return next();
   // A requester's read receipt is not a business event.
   if (segments[0] === 'seek-permissions' && segments[1] === 'seen') return next();
