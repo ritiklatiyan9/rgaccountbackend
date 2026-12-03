@@ -629,12 +629,17 @@ const isUnnShop = plot => String(plot.site_id) === '7' && plot.unit_type === 'sh
 const hasUnnBookingAnchor = (plot, first) => isUnnShop(plot) && first?.booking_anchor === true;
 
 export const bookingScheduleError = (plot, installments) => {
-  const salePrice = Number(plot?.sale_price) || 0;
+  const basePrice = Number(plot?.sale_price) || 0;
+  const plc = Math.max(Number(plot?.plc_charges) || 0, 0);
+  const salePaise = Math.round((basePrice + plc) * 100);
+  const salePrice = salePaise / 100;
   const storedFirst = Number(plot?.first_installment) || 0;
-  const expectedFirst = Math.round(salePrice * 25) / 100;
+  const fullPriceQuarter = Math.round(salePaise / 4) / 100;
+  const basePriceQuarter = Math.round(basePrice * 25) / 100;
+  const isCanonicalFirst = storedFirst === fullPriceQuarter || storedFirst === basePriceQuarter;
   const first = installments[0];
   const flexible = plot && hasUnnBookingAnchor(plot, first);
-  if (!flexible && (salePrice <= 0 || Math.abs(storedFirst - expectedFirst) >= 0.01)) return '';
+  if (!flexible && (salePrice <= 0 || !isCanonicalFirst)) return '';
   const bookingDate = scheduleDate(plot.booking_date);
   const unnTerms = isUnnShop(plot);
   if (installments.length < 2) return 'A booking plan needs installment 1 plus at least one later installment.';
@@ -646,12 +651,12 @@ export const bookingScheduleError = (plot, installments) => {
   if (flexible) {
     if (!validFirstDate || new Date(dueMillis).toISOString().slice(0, 10) !== dueDate) return 'Installment 1 must be due within 15 days of booking.';
     if (!(firstAmount > 0 && firstAmount < salePrice)) return 'Installment 1 must be a positive amount below the sale price.';
-  } else if (!validFirstDate || !Number.isFinite(firstAmount) || Math.abs(firstAmount - expectedFirst) >= 0.01) {
+  } else if (!validFirstDate || firstAmount !== storedFirst) {
     return unnTerms ? 'Installment 1 must be 25% of the sale price and due within 15 days of booking.'
       : 'Installment 1 must be 25% of the sale price on the booking date.';
   }
   const scheduled = installments.reduce((sum, row) => sum + Math.round(Number(row?.amount) * 100), 0);
-  if (scheduled !== Math.round(salePrice * 100)) return 'The installment schedule must cover the full sale price.';
+  if (scheduled !== salePaise) return 'The installment schedule must cover the full sale price.';
   return '';
 };
 
@@ -735,7 +740,7 @@ export const replaceInstallments = asyncHandler(async (req, res) => {
   const client = await pool.connect();
   try {
     await client.query('BEGIN');
-    const plot = (await client.query('SELECT id, site_id, unit_type, installments_enabled, sale_price, first_installment, booking_date::text FROM plots WHERE id = $1 FOR UPDATE', [plotId])).rows[0];
+    const plot = (await client.query('SELECT id, site_id, unit_type, installments_enabled, sale_price, plc_charges, first_installment, booking_date::text FROM plots WHERE id = $1 FOR UPDATE', [plotId])).rows[0];
     if (!plot) { await client.query('ROLLBACK'); return res.status(404).json({ message: 'Plot not found' }); }
     const scheduleError = bookingScheduleError(plot, installments);
     if (scheduleError) { await client.query('ROLLBACK'); return res.status(400).json({ message: scheduleError }); }
@@ -939,7 +944,7 @@ export const paymentManagementList = asyncHandler(async (req, res) => {
 
   // ── Fetch all plots for this site ──
   let plotQuery = `
-    SELECT p.id, p.unit_type, p.unit_details, p.plot_no, p.block, p.buyer_name, p.sale_price, p.status AS plot_status,
+    SELECT p.id, p.unit_type, p.unit_details, p.plot_no, p.block, p.buyer_name, p.sale_price, p.plc_charges, p.status AS plot_status,
            p.installments_enabled, p.interest_enabled, p.interest_rate, p.interest_type,
            p.booking_date, p.booking_by, p.assigned_admin_id
     FROM plots p

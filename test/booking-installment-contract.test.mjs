@@ -44,8 +44,8 @@ test('Naya Baazar saves the custom first amount with the schedule and locks it o
   t.after(() => database.close());
   await database.exec(`
     CREATE TABLE plots (id integer PRIMARY KEY, site_id integer, unit_type text, booking_date date,
-      first_installment numeric, sale_price numeric, installments_enabled boolean, approval_requested_by integer);
-    INSERT INTO plots VALUES (1091, 7, 'shop', '2026-09-14', 250000, 1000000, true, 4);
+      first_installment numeric, sale_price numeric, plc_charges numeric, installments_enabled boolean, approval_requested_by integer);
+    INSERT INTO plots VALUES (1091, 7, 'shop', '2026-09-14', 250000, 1000000, 0, true, 4);
     CREATE TABLE plot_installments (id integer PRIMARY KEY GENERATED ALWAYS AS IDENTITY, plot_id integer,
       installment_name text, amount numeric, due_date date, sort_order integer, status text,
       paid_amount numeric, updated_at timestamptz);
@@ -77,4 +77,17 @@ test('Naya Baazar saves the custom first amount with the schedule and locks it o
   assert.equal(rejected.code, 409);
   assert.match(rejected.data.message, /locked/);
   assert.equal(await readFirstAmount(), 300000);
+
+  await database.exec('UPDATE plots SET plc_charges = 200000 WHERE id = 1091');
+  const shortPlan = await call(replaceInstallments, edited);
+  assert.equal(shortPlan.code, 400);
+  assert.match(shortPlan.data.message, /full sale price/);
+  const withPlc = await call(replaceInstallments, [
+    edited[0],
+    { ...edited[1], amount: '300000.00', due_date: '2026-12-14' },
+    { amount: '300000.00', due_date: '2027-06-14' },
+    { amount: '300000.00', due_date: '2027-09-14' },
+  ]);
+  assert.equal(withPlc.code, 200);
+  assert.deepEqual(withPlc.data.installments.map(row => Number(row.amount)), [300000, 300000, 300000, 300000]);
 });
